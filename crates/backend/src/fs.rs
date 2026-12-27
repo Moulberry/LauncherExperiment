@@ -310,7 +310,7 @@ pub fn copy_content_recursive(
     from: &Path,
     to: &Path,
     strict: bool,
-    progress: &dyn Fn(u64, u64),
+    progress: &dyn Fn(u64, u64) -> bool,
 ) -> std::io::Result<()> {
     let from = from.canonicalize()?;
     if !from.is_dir() {
@@ -373,7 +373,10 @@ pub fn copy_content_recursive(
             }
         }
     }
-    (progress)(0, total_bytes);
+    let should_continue = (progress)(0, total_bytes);
+    if !should_continue {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
 
     for directory in directories {
         _ = std::fs::create_dir(to.join(directory));
@@ -389,7 +392,10 @@ pub fn copy_content_recursive(
                 }
             },
         }
-        (progress)(copied_bytes, total_bytes);
+        let should_continue = (progress)(copied_bytes, total_bytes);
+        if !should_continue {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
     }
     if strict && copied_bytes != total_bytes {
         return Err(Error::new(
@@ -514,7 +520,7 @@ pub fn rename_with_fallback_across_devices(from: &Path, to: &Path) -> std::io::R
                 _ = std::fs::remove_file(from);
             } else if file_type.is_dir() {
                 std::fs::create_dir(to)?;
-                if let Err(err) = copy_content_recursive(from, to, true, &|_, _| {}) {
+                if let Err(err) = copy_content_recursive(from, to, true, &|_, _| true) {
                     _ = std::fs::remove_dir_all(to);
                     return Err(err);
                 } else {

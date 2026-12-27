@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use auth::{
     credentials::AccountCredentials,
@@ -17,7 +14,7 @@ use schema::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{BackendState, account::BackendAccount, instance::InstanceStats};
+use crate::{BackendState, account::BackendAccount, instance::InstanceStats, launcher_import::InstanceToImport};
 
 #[derive(Deserialize)]
 struct MMCPack {
@@ -441,13 +438,6 @@ async fn import_accounts_from_multimc(
     tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Normal);
 }
 
-struct MultiMCInstanceToImport {
-    pandora_path: PathBuf,
-    multimc_instance_cfg: PathBuf,
-    multimc_mmc_pack: PathBuf,
-    folder: Arc<Path>,
-}
-
 fn import_instances_from_multimc(
     backend: &BackendState,
     import_job: &ImportFromOtherLauncherJob,
@@ -481,80 +471,31 @@ fn import_instances_from_multimc(
             continue;
         }
 
-        to_import.push(MultiMCInstanceToImport {
+        let Some((configuration, stats)) = try_load_from_multimc(&multimc_instance_cfg, &multimc_mmc_pack) else {
+            log::warn!("Skipping multimc instance {:?} because data couldn't be read", multimc_instance_cfg);
+            continue;
+        };
+
+        let mmc_dot_minecraft = folder.join(".minecraft");
+        let mmc_minecraft = folder.join("minecraft");
+        let minecraft_folder = if mmc_minecraft.exists() {
+            Some(mmc_minecraft)
+        } else if mmc_dot_minecraft.exists() {
+            Some(mmc_dot_minecraft)
+        } else {
+            None
+        };
+
+        to_import.push(InstanceToImport {
             pandora_path,
-            multimc_instance_cfg,
-            multimc_mmc_pack,
-            folder: folder.clone(),
+            configuration,
+            stats: Some(stats),
+            minecraft_folder,
+            icon_path: Some(folder.join("icon.png")),
         });
     }
 
-    all_tracker.set_total(to_import.len());
-
-    for to_import in to_import {
-        let title = format!("Importing {}", to_import.folder.file_name().unwrap().to_string_lossy());
-        let tracker = modal_action.push_tracker(title.into());
-
-        let Some((configuration, stats)) =
-            try_load_from_multimc(&to_import.multimc_instance_cfg, &to_import.multimc_mmc_pack)
-        else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            continue;
-        };
-        let Ok(configuration_bytes) = serde_json::to_vec(&configuration) else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            continue;
-        };
-
-        _ = std::fs::create_dir_all(&to_import.pandora_path);
-
-        // Copy .minecraft folder
-        let mmc_dot_minecraft = to_import.folder.join(".minecraft");
-        let mmc_minecraft = to_import.folder.join("minecraft");
-        let target_dot_minecraft = to_import.pandora_path.join(".minecraft");
-        if mmc_minecraft.exists() {
-            _ = std::fs::create_dir_all(&target_dot_minecraft);
-            _ = crate::fs::copy_content_recursive(&mmc_minecraft, &target_dot_minecraft, false, &|copied, total| {
-                tracker.set_total(total as usize);
-                tracker.set_count(copied as usize);
-            });
-        } else if mmc_dot_minecraft.exists() {
-            _ = std::fs::create_dir_all(&target_dot_minecraft);
-            _ = crate::fs::copy_content_recursive(
-                &mmc_dot_minecraft,
-                &target_dot_minecraft,
-                false,
-                &|copied, total| {
-                    tracker.set_total(total as usize);
-                    tracker.set_count(copied as usize);
-                },
-            );
-        }
-
-        // Copy icon
-        _ = crate::fs::fastcopy(
-            &to_import.folder.join("icon.png"),
-            &to_import.pandora_path.join("icon.png"),
-            true,
-            false,
-        );
-
-        // Write info_v1.json
-        let info_path = to_import.pandora_path.join("info_v1.json");
-        _ = crate::fs::write_safe(&info_path, &configuration_bytes);
-
-        // Write stats_v1.json if we have some stats
-        if stats != InstanceStats::default() {
-            let stats_path = to_import.pandora_path.join("stats_v1.json");
-            if let Ok(stats_bytes) = serde_json::to_vec(&stats) {
-                _ = crate::fs::write_safe(&stats_path, &stats_bytes);
-            }
-        }
-
-        all_tracker.add_count(1);
-
-        tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Fast);
-    }
+    super::import_instances(&all_tracker, modal_action, &to_import, &|_| {});
 
     all_tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Normal);
 }

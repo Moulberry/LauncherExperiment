@@ -1,22 +1,13 @@
 use std::{
-    io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use bridge::{import::ImportFromOtherLauncherJob, modal_action::ModalAction};
-use image::ImageFormat;
 use rustc_hash::FxHashMap;
 use schema::{instance::InstanceConfiguration, loader::Loader};
 
-use crate::BackendState;
-
-struct ModrinthInstanceToImport {
-    pandora_path: PathBuf,
-    instance_configuration: InstanceConfiguration,
-    icon_path: Option<String>,
-    minecraft_folder: Arc<Path>,
-}
+use crate::{BackendState, launcher_import::InstanceToImport};
 
 fn table_exists(conn: &rusqlite::Connection, table_name: &str) -> bool {
     conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1", [table_name], |_| Ok(()))
@@ -88,70 +79,18 @@ pub fn import_instances_from_modrinth(
 
         let loader = Loader::from_name(&mod_loader).unwrap_or(Loader::Vanilla);
 
-        let instance_configuration = InstanceConfiguration::new(game_version.into(), loader);
+        let configuration = InstanceConfiguration::new(game_version.into(), loader);
 
-        to_import.push(ModrinthInstanceToImport {
+        to_import.push(InstanceToImport {
             pandora_path,
-            instance_configuration,
-            icon_path,
-            minecraft_folder: profile.clone(),
+            configuration,
+            stats: None,
+            minecraft_folder: Some(profile.to_path_buf()),
+            icon_path: icon_path.map(|icon_path| PathBuf::from(&icon_path)),
         });
     }
 
-    all_tracker.set_total(to_import.len());
-
-    for to_import in to_import {
-        let title = format!("Importing {}", to_import.pandora_path.file_name().unwrap().to_string_lossy());
-        let tracker = modal_action.push_tracker(title.into());
-
-        let Ok(configuration_bytes) = serde_json::to_vec(&to_import.instance_configuration) else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            continue;
-        };
-
-        _ = std::fs::create_dir_all(&to_import.pandora_path);
-
-        // Copy .minecraft folder
-        let target_dot_minecraft = to_import.pandora_path.join(".minecraft");
-
-        _ = std::fs::create_dir_all(&target_dot_minecraft);
-        _ = crate::fs::copy_content_recursive(
-            &to_import.minecraft_folder,
-            &target_dot_minecraft,
-            false,
-            &|copied, total| {
-                tracker.set_total(total as usize);
-                tracker.set_count(copied as usize);
-            },
-        );
-
-        // Copy icon
-        if let Some(icon_path) = to_import.icon_path {
-            let icon_path = Path::new(&icon_path);
-
-            if let Ok(icon_bytes) = std::fs::read(icon_path) {
-                if let Ok(format) = image::guess_format(&icon_bytes) {
-                    if format == ImageFormat::Png {
-                        _ = crate::fs::write_safe(&to_import.pandora_path.join("icon.png"), &icon_bytes);
-                    } else if let Ok(image) = image::load_from_memory_with_format(&icon_bytes, format) {
-                        let mut png_bytes = Vec::new();
-                        let mut cursor = Cursor::new(&mut png_bytes);
-                        if image.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                            _ = crate::fs::write_safe(&to_import.pandora_path.join("icon.png"), &png_bytes);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Write info_v1.json
-        let info_path = to_import.pandora_path.join("info_v1.json");
-        _ = crate::fs::write_safe(&info_path, &configuration_bytes);
-
-        all_tracker.add_count(1);
-
-        tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Fast);
-    }
+    super::import_instances(&all_tracker, modal_action, &to_import, &|_| {});
 
     all_tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Normal);
 

@@ -914,7 +914,7 @@ impl BackendState {
             if connector.exists() {
                 let original_connector = original_mods_dir.join(".connector");
                 _ = std::fs::create_dir_all(&original_connector);
-                _ = crate::fs::copy_content_recursive(&connector, &original_connector, false, &|_, _| {});
+                _ = crate::fs::copy_content_recursive(&connector, &original_connector, false, &|_, _| true);
             }
         }
 
@@ -1031,6 +1031,7 @@ impl BackendState {
                     let res = crate::fs::copy_content_recursive(&from, &to, false, &|count, total| {
                         inner.set_count(count as usize);
                         inner.set_total(total as usize);
+                        true
                     });
 
                     if let Err(err) = res {

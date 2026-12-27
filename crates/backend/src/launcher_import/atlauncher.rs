@@ -1,4 +1,4 @@
-use crate::{BackendState, account::BackendAccount};
+use crate::{BackendState, account::BackendAccount, launcher_import::InstanceToImport};
 use auth::{
     credentials::AccountCredentials,
     models::{TokenWithExpiry, XstsToken},
@@ -6,17 +6,12 @@ use auth::{
 };
 use bridge::{import::ImportFromOtherLauncherJob, modal_action::ModalAction};
 use chrono::DateTime;
-use log::debug;
 use schema::{
     instance::{InstanceConfiguration, InstanceMemoryConfiguration, InstanceWrapperCommandConfiguration},
     loader::Loader,
 };
 use serde::Deserialize;
-use std::{
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::Arc,
-};
+use std::{path::Path, str::FromStr};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -367,12 +362,6 @@ async fn import_accounts_from_atlauncher(
     Some(accounts_json)
 }
 
-struct AtLauncherInstanceToImport {
-    pandora_path: PathBuf,
-    config_path: PathBuf,
-    folder: Arc<Path>,
-}
-
 fn try_load_from_atlauncher(
     config_path: &Path,
     launcher_config: &AtLauncherConfig,
@@ -469,53 +458,32 @@ fn import_instances_from_atlauncher(
             continue;
         }
 
-        debug!("Loading: {:?}", filename);
+        let Ok(configuration) = try_load_from_atlauncher(&atlauncher_instance_cfg, launcher_config, accounts) else {
+            log::error!("Failed to load config path from atlauncher for {:?}", folder.file_name().unwrap());
+            continue;
+        };
 
-        to_import.push(AtLauncherInstanceToImport {
+        to_import.push(InstanceToImport {
             pandora_path,
-            config_path: atlauncher_instance_cfg,
-            folder: folder.clone(),
+            configuration,
+            stats: None,
+            minecraft_folder: Some(folder.to_path_buf()),
+            icon_path: Some(folder.join("instance.png")),
         });
     }
 
     all_tracker.set_total(to_import.len());
 
-    for to_import in to_import {
-        let title = format!("Importing {}", to_import.folder.file_name().unwrap().to_string_lossy());
-        let tracker = modal_action.push_tracker(title.into());
-
-        let Ok(configuration) = try_load_from_atlauncher(&to_import.config_path, launcher_config, accounts) else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            log::error!(
-                "Failed to load config path from atlauncher for {:?}",
-                to_import.folder.file_name().unwrap()
-            );
-            continue;
-        };
-
-        let Ok(configuration_bytes) = serde_json::to_vec(&configuration) else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            continue;
-        };
-
-        _ = std::fs::create_dir_all(&to_import.pandora_path);
-        let target_dot_minecraft = to_import.pandora_path.join(".minecraft");
-
-        _ = std::fs::create_dir_all(&target_dot_minecraft);
-        _ = crate::fs::copy_content_recursive(&to_import.folder, &target_dot_minecraft, false, &|copied, total| {
-            tracker.set_total(total as usize);
-            tracker.set_count(copied as usize);
-        });
-
+    super::import_instances(&all_tracker, modal_action, &to_import, &|folder| {
         // remove old configuration, rename icon path.
-        _ = std::fs::rename(&target_dot_minecraft.join("instance.png"), &to_import.pandora_path.join("icon.png"));
-        _ = std::fs::remove_file(&target_dot_minecraft.join("instance.json"));
+        _ = std::fs::remove_file(&folder.join("instance.png"));
+        _ = std::fs::remove_file(&folder.join("instance.json"));
 
         // move disable mods
-        let mods_path = target_dot_minecraft.join("mods");
-        let resourcepacks_path = target_dot_minecraft.join("resourcepacks");
+        let mods_path = folder.join("mods");
+        let resourcepacks_path = folder.join("resourcepacks");
 
-        let disabled_mods_path = target_dot_minecraft.join("disabledmods");
+        let disabled_mods_path = folder.join("disabledmods");
         if let Ok(disabled_mods_folder) = std::fs::read_dir(&disabled_mods_path) {
             // moving mods to the mods folder could throw an error if there was no mod folder, if all mods were disabled for example
             _ = std::fs::create_dir(&mods_path);
@@ -538,18 +506,11 @@ fn import_instances_from_atlauncher(
 
                 _ = std::fs::rename(entry.path(), new_path.join(file_name + ".disabled"));
             }
-
-            // cleanup old disabled mod folder
-            _ = std::fs::remove_dir_all(&disabled_mods_path);
         }
 
-        let info_path = to_import.pandora_path.join("info_v1.json");
-        _ = crate::fs::write_safe(&info_path, &configuration_bytes);
-
-        all_tracker.add_count(1);
-
-        tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Fast);
-    }
+        // cleanup old disabled mod folder
+        _ = std::fs::remove_dir_all(&disabled_mods_path);
+    });
 
     all_tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Normal);
 }

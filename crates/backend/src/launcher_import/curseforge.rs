@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use bridge::{import::ImportFromOtherLauncherJob, modal_action::ModalAction};
 use schema::{
@@ -12,7 +9,7 @@ use schema::{
 use serde::Deserialize;
 use ustr::Ustr;
 
-use crate::BackendState;
+use crate::{BackendState, launcher_import::InstanceToImport};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,13 +91,6 @@ pub fn import_from_curseforge(
     modal_action.set_finished();
 }
 
-#[derive(Debug)]
-struct CurseforgeInstanceToImport {
-    pandora_path: PathBuf,
-    config_path: PathBuf,
-    folder: Arc<Path>,
-}
-
 pub fn import_instances_from_curseforge(
     backend: &BackendState,
     import_job: &ImportFromOtherLauncherJob,
@@ -133,58 +123,38 @@ pub fn import_instances_from_curseforge(
             continue;
         }
 
-        to_import.push(CurseforgeInstanceToImport {
-            pandora_path,
-            config_path: curseforge_config,
-            folder: folder.clone(),
-        });
-    }
-
-    all_tracker.set_total(to_import.len());
-
-    for to_import in to_import {
-        let title = format!("Importing {}", to_import.folder.file_name().unwrap().to_string_lossy());
-        let tracker = modal_action.push_tracker(title.into());
-
-        let Some(configuration) = try_load_from_curseforge(&to_import.config_path) else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            log::error!(
-                "Failed to load config path from curseforge for {:?}",
-                to_import.folder.file_name().unwrap()
-            );
+        let Some(configuration) = try_load_from_curseforge(&curseforge_config) else {
+            log::error!("Failed to load config path from curseforge for {:?}", folder.file_name().unwrap());
             continue;
         };
 
-        let Ok(configuration_bytes) = serde_json::to_vec(&configuration) else {
-            tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Error);
-            continue;
-        };
-
-        _ = std::fs::create_dir_all(&to_import.pandora_path);
-        let target_dot_minecraft = to_import.pandora_path.join(".minecraft");
-
-        _ = std::fs::create_dir_all(&target_dot_minecraft);
-        _ = crate::fs::copy_content_recursive(&to_import.folder, &target_dot_minecraft, false, &|copied, total| {
-            tracker.set_total(total as usize);
-            tracker.set_count(copied as usize);
-        });
-
-        // remove old configuration, rename icon path.
-        // if this errors we just fall back on default icon, it's fine.
-        if let Ok(mut logo_dir) = target_dot_minecraft.join("profileImage").read_dir() {
-            if let Some(file_path) = logo_dir.next() {
-                _ = std::fs::rename(&file_path.unwrap().path(), &to_import.pandora_path.join("icon.png"));
+        let mut icon_path = None;
+        if let Ok(mut logo_dir) = folder.join("profileImage").read_dir() {
+            while let Some(Ok(entry)) = logo_dir.next() {
+                let path = entry.path();
+                let Some(file_name) = path.file_name() else {
+                    continue;
+                };
+                if file_name.as_encoded_bytes().starts_with(&[b'.']) {
+                    continue;
+                }
+                icon_path = Some(path);
             }
         }
-        _ = std::fs::remove_file(&target_dot_minecraft.join("minecraftinstance.json"));
 
-        let info_path = to_import.pandora_path.join("info_v1.json");
-        _ = crate::fs::write_safe(&info_path, &configuration_bytes);
-
-        all_tracker.add_count(1);
-
-        tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Fast);
+        to_import.push(InstanceToImport {
+            pandora_path,
+            configuration,
+            stats: None,
+            minecraft_folder: Some(folder.to_path_buf()),
+            icon_path,
+        });
     }
+
+    super::import_instances(&all_tracker, modal_action, &to_import, &|folder| {
+        _ = std::fs::remove_dir_all(folder.join("profileImage"));
+        _ = std::fs::remove_file(folder.join("minecraftinstance.json"));
+    });
 
     all_tracker.set_finished(bridge::modal_action::ProgressTrackerFinishType::Normal);
 }
