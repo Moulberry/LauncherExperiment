@@ -177,5 +177,38 @@ impl LegacyVersionInfo {
 #[derive(Debug)]
 pub struct ForgeMavenManifest(pub Vec<Ustr>);
 
+/// Finds the version equal to `expected`, or `expected` with a suffix (e.g. `1.7.10-10.13.4.1614-1.7.10`)
+pub fn find_forge_maven_version(manifest: &ForgeMavenManifest, expected: &str) -> Option<Ustr> {
+    let has_suffix = |version: &str| version.strip_prefix(expected).is_some_and(|suffix| suffix.starts_with('-'));
+
+    let mut versions = manifest.0.iter();
+    versions
+        .clone()
+        .find(|version| version.as_str() == expected)
+        .or_else(|| versions.find(|version| has_suffix(version.as_str())))
+        .copied()
+}
+
 #[derive(Debug)]
 pub struct NeoforgeMavenManifest(pub Vec<Ustr>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_forge_maven_version() {
+        let manifest = ForgeMavenManifest(vec![
+            "1.20.1-47.4.10".into(),
+            "1.20.1-47.4.1".into(),
+            "1.7.10-10.13.4.1614-1.7.10".into(),
+        ]);
+
+        assert_eq!(find_forge_maven_version(&manifest, "1.20.1-47.4.1"), Some("1.20.1-47.4.1".into()));
+        assert_eq!(
+            find_forge_maven_version(&manifest, "1.7.10-10.13.4.1614"),
+            Some("1.7.10-10.13.4.1614-1.7.10".into())
+        );
+        assert_eq!(find_forge_maven_version(&manifest, "1.20.1-47.4"), None);
+    }
+}

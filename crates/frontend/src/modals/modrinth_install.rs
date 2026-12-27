@@ -479,7 +479,7 @@ impl InstallDialog {
                     };
 
                     let mut target = install_target.clone();
-                    if let InstallTarget::NewInstance { name } = &mut target {
+                    if let InstallTarget::NewInstance { name, .. } = &mut target {
                         *name = Some(this.name.as_str().into());
                     }
 
@@ -595,7 +595,10 @@ impl InstallDialog {
             })
             .child(Button::new("create").success().label(create_instance_label).on_click(cx.listener(
                 |this, _, _, _| {
-                    this.target = Some(InstallTarget::NewInstance { name: None });
+                    this.target = Some(InstallTarget::NewInstance {
+                        name: None,
+                        loader_version: None,
+                    });
                     this.fixed_minecraft_version = None;
                     this.force_target_loader = false;
                     this.target_loader = None;

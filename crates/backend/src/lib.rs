@@ -24,6 +24,7 @@ mod launcher_import;
 mod log_reader;
 mod metadata;
 mod mod_metadata;
+mod pakku;
 mod persistent;
 mod quickplay_presets;
 mod server_list_pinger;

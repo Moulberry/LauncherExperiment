@@ -715,7 +715,7 @@ impl ContentListDelegate {
 
                 Some(files)
             } else {
-                None
+                extra.modpack_files()
             };
 
             if let Some(files) = files {

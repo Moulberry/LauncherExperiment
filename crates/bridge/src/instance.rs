@@ -346,6 +346,9 @@ pub enum ContentType {
         files: Arc<[ModpackFile]>,
         minecraft: CurseforgeModpackMinecraft,
     },
+    PakkuModpack {
+        files: Arc<[ModpackFile]>,
+    },
     ResourcePack,
     ShaderPack,
 }
@@ -355,6 +358,7 @@ impl ContentType {
         match self {
             ContentType::ModrinthModpack { files, .. } => Some(files),
             ContentType::CurseforgeModpack { files, .. } => Some(files),
+            ContentType::PakkuModpack { files } => Some(files),
             _ => None,
         }
     }
@@ -367,7 +371,8 @@ impl ContentType {
             | Self::NeoForge
             | Self::JavaModule
             | Self::ModrinthModpack { .. }
-            | Self::CurseforgeModpack { .. } => Some(ContentFolder::Mods),
+            | Self::CurseforgeModpack { .. }
+            | Self::PakkuModpack { .. } => Some(ContentFolder::Mods),
             ContentType::ResourcePack => Some(ContentFolder::ResourcePacks),
             ContentType::ShaderPack => Some(ContentFolder::Shaders),
             ContentType::Unknown => None,
@@ -402,7 +407,8 @@ impl ContentType {
             ContentType::Unknown
             | ContentType::JavaModule
             | ContentType::ModrinthModpack { .. }
-            | ContentType::CurseforgeModpack { .. } => [fallback].into(),
+            | ContentType::CurseforgeModpack { .. }
+            | ContentType::PakkuModpack { .. } => [fallback].into(),
         }
     }
 
@@ -415,6 +421,7 @@ impl ContentType {
             | ContentType::JavaModule
             | ContentType::ModrinthModpack { .. }
             | ContentType::CurseforgeModpack { .. }
+            | ContentType::PakkuModpack { .. }
             | ContentType::ResourcePack
             | ContentType::ShaderPack => None,
         }

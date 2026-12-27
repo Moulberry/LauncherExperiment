@@ -251,7 +251,7 @@ impl BackendState {
                 instance_lock_guard = Some(instance_state);
                 None
             }
-        } else if let bridge::install::InstallTarget::NewInstance { name } = &content.target {
+        } else if let bridge::install::InstallTarget::NewInstance { name, loader_version } = &content.target {
             let mut name = name.clone();
             if name.is_none() {
                 // todo: remove this
@@ -261,7 +261,7 @@ impl BackendState {
 
             // todo: use icon of mod/modpack/etc. for icon of instance
             let dot_minecraft_dir = self
-                .create_instance_sanitized(&name, &minecraft_version, loader, None)
+                .create_instance_sanitized(&name, &minecraft_version, loader, *loader_version, None)
                 .map(|v| v.join(".minecraft"));
 
             dot_minecraft_dir.map(|dot_minecraft_dir| InstanceContentDirectories {

@@ -1094,6 +1094,7 @@ impl BackendState {
                     }
                     Some(files)
                 },
+                ContentType::PakkuModpack { files } => Some(files),
                 _ => {
                     let path = &summary.relative_path;
 
@@ -1333,12 +1334,15 @@ impl BackendState {
                 }
 
                 (files.to_vec(), ContentSource::Manual)
+            } else if let ContentType::PakkuModpack { files } = &summary.content_summary.extra {
+                (files.to_vec(), ContentSource::Manual)
             } else {
                 return false;
             };
 
         let mut content_install_files = Vec::new();
         let mut manual_downloads = Vec::new();
+        let mut curseforge_paths = FxHashMap::default();
 
         for file in files.iter() {
             if let Some(summary) = &file.summary
@@ -1363,6 +1367,7 @@ impl BackendState {
                 },
                 ModpackFileSource::DownloadCurseforge { file_id } => {
                     curseforge_file_ids.push(*file_id);
+                    curseforge_paths.insert(*file_id, file.path.as_content_install_path());
                 },
                 ModpackFileSource::Builtin { .. } => {},
             }
@@ -1419,10 +1424,10 @@ impl BackendState {
                     if let Some(download_url) = &file.download_url {
                         content_install_files.push(ContentInstallFile {
                             replace_old: None,
-                            path: ContentInstallPath::InContentFolder {
+                            path: curseforge_paths.remove(&file.id).unwrap_or(ContentInstallPath::InContentFolder {
                                 folder: None,
                                 path: Some(filename),
-                            },
+                            }),
                             download: ContentDownload::Url {
                                 url: download_url.clone(),
                                 sha1: hash,
@@ -1500,6 +1505,7 @@ impl BackendState {
         name: &str,
         version: &str,
         loader: Loader,
+        loader_version: Option<Ustr>,
         icon: Option<EmbeddedOrRaw>,
     ) -> Option<PathBuf> {
         let mut name = sanitize_filename::sanitize_with_options(
@@ -1521,7 +1527,7 @@ impl BackendState {
             }
         }
 
-        return self.create_instance(&name, version, loader, icon);
+        return self.create_instance(&name, version, loader, loader_version, icon);
     }
 
     pub fn create_instance(
@@ -1529,6 +1535,7 @@ impl BackendState {
         name: &str,
         version: &str,
         loader: Loader,
+        loader_version: Option<Ustr>,
         icon: Option<EmbeddedOrRaw>,
     ) -> Option<PathBuf> {
         log::info!("Creating instance {name}");
@@ -1561,6 +1568,7 @@ impl BackendState {
         _ = std::fs::create_dir_all(&instance_dir);
 
         let mut instance_info = InstanceConfiguration::new(version.into(), loader);
+        instance_info.preferred_loader_version = loader_version;
 
         match icon {
             Some(EmbeddedOrRaw::Embedded(e)) => {
