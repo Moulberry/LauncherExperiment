@@ -139,7 +139,7 @@ impl InstanceList {
                         .map(|v| v + 1)
                         .unwrap_or(0)
                 } else {
-                    std::usize::MAX
+                    usize::MAX
                 }
             });
 
