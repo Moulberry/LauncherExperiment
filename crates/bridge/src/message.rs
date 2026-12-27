@@ -35,6 +35,7 @@ use crate::{
     meta::{MetadataRequest, MetadataResult},
     modal_action::ModalAction,
     notify_signal::KeepAliveNotifySignalHandle,
+    safe_path::SafePath,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,17 +61,16 @@ pub struct ExportCurseforgeOptions {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExportableFile {
+    pub path: SafePath,
+    pub size_in_bytes: u64,
+    pub modified_unix_ms: i64,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExportOptions {
-    pub include_saves: bool,
-    pub include_mods: bool,
-    pub include_resourcepacks: bool,
-    pub include_shaders: bool,
-    pub include_configs: bool,
-    pub include_screenshots: bool,
-    pub include_backups: bool,
-    pub include_logs: bool,
-    pub include_cache: bool,
-    pub include_synced: bool,
+    pub files: Vec<SafePath>,
     pub modrinth: ExportModrinthOptions,
     pub curseforge: ExportCurseforgeOptions,
 }
@@ -93,6 +93,10 @@ pub enum MessageToBackend {
         id: InstanceID,
         name: Ustr,
         modal_action: ModalAction,
+    },
+    GetExportableFiles {
+        id: InstanceID,
+        channel: tokio::sync::oneshot::Sender<Vec<ExportableFile>>,
     },
     ExportInstance {
         id: InstanceID,

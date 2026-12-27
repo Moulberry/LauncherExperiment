@@ -4,11 +4,12 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use bridge::{
     instance::InstanceID,
-    message::{ExportFormat, ExportOptions},
+    message::{ExportFormat, ExportOptions, ExportableFile},
     modal_action::{ModalAction, ProgressTracker, ProgressTrackerFinishType},
     safe_path::SafePath,
 };
@@ -74,11 +75,17 @@ struct ExportFile {
     enabled: bool,
 }
 
+impl ExportFile {
+    fn new(abs: PathBuf, rel: SafePath) -> Self {
+        let enabled = !rel.file_name().is_some_and(|name| name.ends_with(".disabled"));
+        Self { abs, rel, enabled }
+    }
+}
+
 struct ExportInstanceData {
     root_path: Arc<Path>,
     dot_minecraft_path: Arc<Path>,
     configuration: InstanceConfiguration,
-    sync_targets: SyncTargets,
 }
 
 impl ExportInstanceData {
@@ -139,7 +146,6 @@ pub async fn export_instance(
                 root_path: Arc::clone(&instance.root_path),
                 dot_minecraft_path: Arc::clone(&instance.dot_minecraft_path),
                 configuration: instance.configuration.get().clone(),
-                sync_targets: backend.config.lock().get().sync_targets.clone(),
             })
         } else {
             None
@@ -152,7 +158,7 @@ pub async fn export_instance(
     };
 
     let result: Result<(), ExportError> = match format {
-        ExportFormat::Zip => export_instance_zip(&backend, &instance, &options, &output, &modal_action).await,
+        ExportFormat::Zip => export_instance_zip(&instance, &options, &output, &modal_action).await,
         ExportFormat::Modrinth => export_modrinth_pack(&backend, &instance, &options, &output, &modal_action).await,
         ExportFormat::Curseforge => export_curseforge_pack(&backend, &instance, &options, &output, &modal_action).await,
     };
@@ -167,7 +173,6 @@ pub async fn export_instance(
 }
 
 async fn export_instance_zip(
-    backend: &BackendState,
     instance: &ExportInstanceData,
     options: &ExportOptions,
     output: &Path,
@@ -176,14 +181,7 @@ async fn export_instance_zip(
     check_cancel(modal_action)?;
     let collect_tracker = modal_action.push_tracker("Collecting files...".into());
 
-    let files = collect_files(
-        &instance.root_path,
-        &instance.dot_minecraft_path,
-        options,
-        &instance.sync_targets,
-        &backend.directories.synced_dir,
-        modal_action,
-    )?;
+    let files = collect_files(&instance.root_path, &instance.dot_minecraft_path, options, modal_action)?;
     collect_tracker.set_finished(ProgressTrackerFinishType::Normal);
 
     let write_tracker = modal_action.push_tracker("Writing zip".into());
@@ -204,19 +202,12 @@ async fn export_modrinth_pack(
     check_cancel(modal_action)?;
     let collect_tracker = modal_action.push_tracker("Collecting files...".into());
 
-    let files = collect_files(
-        &instance.dot_minecraft_path,
-        &instance.dot_minecraft_path,
-        options,
-        &instance.sync_targets,
-        &backend.directories.synced_dir,
-        modal_action,
-    )?;
+    let files = collect_files(&instance.dot_minecraft_path, &instance.dot_minecraft_path, options, modal_action)?;
     collect_tracker.set_finished(ProgressTrackerFinishType::Normal);
 
     let hash_tracker = modal_action.push_tracker("Hashing mods".into());
 
-    let resolved = resolve_modrinth_files(backend, instance, options, &files, modal_action, &hash_tracker).await?;
+    let resolved = resolve_modrinth_files(backend, instance, &files, modal_action, &hash_tracker).await?;
     hash_tracker.set_finished(ProgressTrackerFinishType::Normal);
 
     let mut exclude = HashSet::new();
@@ -254,19 +245,12 @@ async fn export_curseforge_pack(
     check_cancel(modal_action)?;
     let collect_tracker = modal_action.push_tracker("Collecting files...".into());
 
-    let files = collect_files(
-        &instance.dot_minecraft_path,
-        &instance.dot_minecraft_path,
-        options,
-        &instance.sync_targets,
-        &backend.directories.synced_dir,
-        modal_action,
-    )?;
+    let files = collect_files(&instance.dot_minecraft_path, &instance.dot_minecraft_path, options, modal_action)?;
     collect_tracker.set_finished(ProgressTrackerFinishType::Normal);
 
     let hash_tracker = modal_action.push_tracker("Hashing mods".into());
 
-    let resolved = resolve_curseforge_files(backend, instance, options, &files, modal_action, &hash_tracker).await?;
+    let resolved = resolve_curseforge_files(backend, instance, &files, modal_action, &hash_tracker).await?;
     hash_tracker.set_finished(ProgressTrackerFinishType::Normal);
 
     let mut exclude = HashSet::new();
@@ -299,68 +283,88 @@ async fn export_curseforge_pack(
     Ok(())
 }
 
-fn collect_files(
-    root: &Path,
+pub fn list_exportable_files(
     dot_minecraft_path: &Path,
-    options: &ExportOptions,
     sync_targets: &SyncTargets,
     synced_dir: &Path,
-    modal_action: &ModalAction,
-) -> Result<Vec<ExportFile>, ExportError> {
+) -> Vec<ExportableFile> {
     let mut files = Vec::new();
     let sync_target_paths = SyncTargetPaths::new(sync_targets);
-    let walker = WalkDir::new(root).follow_links(true);
 
-    for entry in walker.into_iter() {
-        check_cancel(modal_action)?;
-        let entry = entry.map_err(|e| e.to_string())?;
+    for entry in WalkDir::new(dot_minecraft_path).follow_links(true) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                log::warn!("Skipping unreadable file while listing files to export: {err}");
+                continue;
+            },
+        };
         if entry.file_type().is_dir() {
             continue;
         }
 
-        let Ok(rel) = entry.path().strip_prefix(root) else {
+        let Some(path) = entry.path().strip_prefix(dot_minecraft_path).ok().and_then(SafePath::from_std_path) else {
             continue;
         };
-        let Some(rel) = SafePath::from_std_path(rel) else {
+        if is_export_junk(&path) || is_ignored(&path) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if rel.as_ref().components().next().is_none() {
-            continue;
-        }
 
-        let rel_to_dot_minecraft = entry.path().strip_prefix(dot_minecraft_path).ok().and_then(SafePath::from_std_path);
+        let synced = matches_sync_target(&path, &sync_target_paths)
+            || entry.path().canonicalize().is_ok_and(|real_path| real_path.starts_with(synced_dir));
 
-        if !options.include_synced {
-            if let Ok(real_path) = entry.path().canonicalize() {
-                if real_path.starts_with(synced_dir) {
-                    continue;
-                }
-            }
-            if let Some(rel_to_dot_minecraft) = rel_to_dot_minecraft.as_ref() {
-                if matches_sync_target(rel_to_dot_minecraft, &sync_target_paths) {
-                    continue;
-                }
-            }
-        }
-
-        if is_export_junk(&rel) {
-            continue;
-        }
-
-        if should_skip(&rel, rel_to_dot_minecraft.as_ref(), options) {
-            continue;
-        }
-
-        let enabled = if let Some(filename) = rel.file_name() {
-            !filename.ends_with(".disabled")
-        } else {
-            true
-        };
-        files.push(ExportFile {
-            abs: entry.path().to_path_buf(),
-            rel,
-            enabled,
+        files.push(ExportableFile {
+            selected: !synced && is_selected_by_default(&path),
+            path,
+            size_in_bytes: metadata.len(),
+            modified_unix_ms: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or_default(),
         });
+    }
+
+    files
+}
+
+fn collect_files(
+    root: &Path,
+    dot_minecraft_path: &Path,
+    options: &ExportOptions,
+    modal_action: &ModalAction,
+) -> Result<Vec<ExportFile>, ExportError> {
+    let mut files = Vec::new();
+
+    if root != dot_minecraft_path {
+        let walker = WalkDir::new(root).follow_links(true).into_iter();
+        // original_mods only exists while the game is running and duplicates the mods folder
+        for entry in walker
+            .filter_entry(|entry| entry.path() != dot_minecraft_path && entry.path() != root.join("original_mods"))
+        {
+            check_cancel(modal_action)?;
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            let Some(rel) = entry.path().strip_prefix(root).ok().and_then(SafePath::from_std_path) else {
+                continue;
+            };
+            if !is_export_junk(&rel) {
+                files.push(ExportFile::new(entry.into_path(), rel));
+            }
+        }
+    }
+
+    let Some(prefix) = dot_minecraft_path.strip_prefix(root).ok().and_then(SafePath::from_std_path) else {
+        return Err("Unable to export instance, invalid .minecraft path".into());
+    };
+    for path in &options.files {
+        files.push(ExportFile::new(path.to_path(dot_minecraft_path), prefix.join(path)));
     }
 
     Ok(files)
@@ -405,14 +409,6 @@ fn matches_sync_target(rel_to_dot_minecraft: &SafePath, sync_targets: &SyncTarge
     false
 }
 
-static KNOWN_CACHE_FILES: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
-    let mut set = FxHashSet::default();
-    set.insert("usercache.json");
-    set.insert("usernamecache.json");
-    set.insert("realms_persistence.json");
-    set
-});
-
 static IGNORED_FILES: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
     let mut set = FxHashSet::default();
     set.insert("config/sodium-fingerprint.json");
@@ -423,49 +419,21 @@ static IGNORED_FILES: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
     set
 });
 
-fn should_skip(rel: &SafePath, rel_to_dot_minecraft: Option<&SafePath>, options: &ExportOptions) -> bool {
-    // Exclude log artifacts regardless of where they are in the instance.
-    if !options.include_logs {
-        if let Some(file_name) = rel.file_name() {
-            if ends_with_ignore_ascii_case(file_name, ".log") || ends_with_ignore_ascii_case(file_name, ".log.gz") {
-                return true;
-            }
-        }
-    }
+fn is_ignored(path: &SafePath) -> bool {
+    path.starts_with(".fabric")
+        || path.starts_with("mods/.connector")
+        || path.starts_with("config/axiom/history")
+        || IGNORED_FILES.contains(path.as_str())
+}
 
-    if rel.starts_with(".fabric")
-        || rel.starts_with("mods/.connector")
-        || rel.starts_with("config/axiom/history")
-        || IGNORED_FILES.contains(rel.as_str())
+fn is_selected_by_default(path: &SafePath) -> bool {
+    if let Some(file_name) = path.file_name()
+        && (ends_with_ignore_ascii_case(file_name, ".log") || ends_with_ignore_ascii_case(file_name, ".log.gz"))
     {
-        return true;
+        return false;
     }
 
-    if !options.include_cache && KNOWN_CACHE_FILES.contains(rel.as_str()) {
-        return true;
-    }
-
-    // The common include/exclude toggles are defined relative to the .minecraft folder.
-    let rel = rel_to_dot_minecraft.unwrap_or(rel);
-    let Some(first_component) = rel.as_ref().components().next() else {
-        return true;
-    };
-    let relative_path::Component::Normal(name) = first_component else {
-        return true;
-    };
-
-    match name {
-        "logs" | "crash-reports" => !options.include_logs,
-        ".cache" | "downloads" | ".fabric" => !options.include_cache,
-        "saves" => !options.include_saves,
-        "mods" => !options.include_mods,
-        "resourcepacks" => !options.include_resourcepacks,
-        "shaderpacks" => !options.include_shaders,
-        "config" => !options.include_configs,
-        "screenshots" => !options.include_screenshots,
-        "backups" => !options.include_backups,
-        _ => false,
-    }
+    matches!(path.first_folder(), Some("mods" | "config" | "resourcepacks" | "shaderpacks"))
 }
 
 fn is_export_junk(rel: &SafePath) -> bool {
@@ -500,22 +468,21 @@ fn ends_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 async fn resolve_modrinth_files(
     backend: &BackendState,
     _instance: &ExportInstanceData,
-    options: &ExportOptions,
     files: &[ExportFile],
     modal_action: &ModalAction,
     tracker: &ProgressTracker,
 ) -> Result<Vec<ModrinthResolvedFile>, ExportError> {
     let mut candidates = Vec::new();
     for file in files {
-        if is_mod_file(&file.rel) && options.include_mods {
+        if is_mod_file(&file.rel) {
             candidates.push(file);
             continue;
         }
-        if is_resourcepack_file(&file.rel) && options.include_resourcepacks {
+        if is_resourcepack_file(&file.rel) {
             candidates.push(file);
             continue;
         }
-        if is_shaderpack_file(&file.rel) && options.include_shaders {
+        if is_shaderpack_file(&file.rel) {
             candidates.push(file);
         }
     }
@@ -626,7 +593,6 @@ async fn resolve_modrinth_files(
 async fn resolve_curseforge_files(
     backend: &BackendState,
     _instance: &ExportInstanceData,
-    options: &ExportOptions,
     files: &[ExportFile],
     modal_action: &ModalAction,
     tracker: &ProgressTracker,
@@ -635,15 +601,15 @@ async fn resolve_curseforge_files(
 
     for file in files {
         check_cancel(modal_action)?;
-        if is_mod_file(&file.rel) && options.include_mods {
+        if is_mod_file(&file.rel) {
             candidates.push((file.rel.clone(), file.abs.clone(), file.enabled, true));
             continue;
         }
-        if is_resourcepack_file(&file.rel) && options.include_resourcepacks {
+        if is_resourcepack_file(&file.rel) {
             candidates.push((file.rel.clone(), file.abs.clone(), file.enabled, false));
             continue;
         }
-        if is_shaderpack_file(&file.rel) && options.include_shaders {
+        if is_shaderpack_file(&file.rel) {
             candidates.push((file.rel.clone(), file.abs.clone(), file.enabled, false));
         }
     }

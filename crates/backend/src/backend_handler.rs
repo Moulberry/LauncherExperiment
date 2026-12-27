@@ -200,6 +200,23 @@ impl BackendState {
                     crate::duplicate::duplicate_instance(backend, id, &name, modal_action).await;
                 });
             },
+            MessageToBackend::GetExportableFiles { id, channel } => {
+                let instance_state = self.instance_state.read();
+                let Some(instance) = instance_state.instances.get(id) else {
+                    self.send.send_error("Unable to list files to export, unknown id");
+                    return;
+                };
+                let dot_minecraft_path = instance.dot_minecraft_path.clone();
+                let sync_targets = self.config.lock().get().sync_targets.clone();
+                let synced_dir = self.directories.synced_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    _ = channel.send(crate::export::list_exportable_files(
+                        &dot_minecraft_path,
+                        &sync_targets,
+                        &synced_dir,
+                    ));
+                });
+            },
             MessageToBackend::ExportInstance {
                 id,
                 format,
