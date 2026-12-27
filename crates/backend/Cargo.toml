@@ -55,6 +55,7 @@ rusqlite.workspace = true
 walkdir.workspace = true
 zip.workspace = true
 url.workspace = true
+urlencoding.workspace = true
 crc32fast.workspace = true
 scopeguard.workspace = true
 hickory-resolver.workspace = true

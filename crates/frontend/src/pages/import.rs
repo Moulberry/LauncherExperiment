@@ -180,6 +180,15 @@ impl Render for ImportPage {
                             page.import_modpack(false, t::import::from::pakku_zip::select().into(), window, cx);
                         })),
                 )
+                .child(Button::new("pakku-github").label(t::import::from::pakku_github()).w_full().on_click(
+                    cx.listener(|page, _, window, cx| {
+                        crate::modals::import_from_github::open_import_from_github(
+                            page.backend_handle.clone(),
+                            window,
+                            cx,
+                        );
+                    }),
+                ))
                 .child(Button::new("pakku-folder").label(t::import::from::pakku_folder()).w_full().on_click(
                     cx.listener(|page, _, window, cx| {
                         page.import_modpack(true, t::import::from::pakku_folder::select().into(), window, cx);

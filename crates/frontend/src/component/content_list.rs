@@ -247,7 +247,15 @@ impl ContentListDelegate {
             ContentSource::CurseforgeProject { .. } => t::curseforge::name(),
             _ => t::common::unknown(),
         };
+        // Modpacks from GitHub only have a latest version, so there's no version to choose or source to associate
+        let is_github_modpack =
+            matches!(summary.content_summary.extra, ContentType::PakkuModpack { origin: Some(_), .. });
         let update_button = match status {
+            bridge::instance::ContentUpdateStatus::Unknown | bridge::instance::ContentUpdateStatus::ManualInstall
+                if is_github_modpack =>
+            {
+                None
+            },
             bridge::instance::ContentUpdateStatus::Unknown | bridge::instance::ContentUpdateStatus::ManualInstall => {
                 if summary.content_source == ContentSource::Manual {
                     Some(
@@ -294,8 +302,15 @@ impl ContentListDelegate {
                     .danger()
                     .icon(PandoraIcon::TriangleAlert)
                     .loading(is_loading)
-                    .tooltip(t::instance::content::change_version::no_compatible_versions())
-                    .on_click(open_change_version.clone()),
+                    .map(|button| {
+                        if is_github_modpack {
+                            button.tooltip(t::instance::content::pakku::not_found())
+                        } else {
+                            button
+                                .tooltip(t::instance::content::change_version::no_compatible_versions())
+                                .on_click(open_change_version.clone())
+                        }
+                    }),
             ),
             bridge::instance::ContentUpdateStatus::ErrorInvalidHash => Some(
                 Button::new(("update", element_id))
@@ -307,12 +322,18 @@ impl ContentListDelegate {
             ),
             bridge::instance::ContentUpdateStatus::AlreadyUpToDate => Some(
                 Button::new(("update", element_id))
-                    .icon(PandoraIcon::ArrowLeftRight)
+                    .icon(if is_github_modpack {
+                        PandoraIcon::Check
+                    } else {
+                        PandoraIcon::ArrowLeftRight
+                    })
                     .loading(is_loading)
                     .tooltip(t::instance::content::change_version::up_to_date())
-                    .on_click(open_change_version.clone()),
+                    .when(!is_github_modpack, |button| button.on_click(open_change_version.clone())),
             ),
-            bridge::instance::ContentUpdateStatus::Modrinth | bridge::instance::ContentUpdateStatus::Curseforge => {
+            bridge::instance::ContentUpdateStatus::Modrinth
+            | bridge::instance::ContentUpdateStatus::Curseforge
+            | bridge::instance::ContentUpdateStatus::Pakku => {
                 let updating = self.updating.clone();
                 let backend_handle = self.backend_handle.clone();
                 Some(
@@ -320,11 +341,15 @@ impl ContentListDelegate {
                         .success()
                         .icon(PandoraIcon::Download)
                         .loading(is_loading)
-                        .tooltip(t::instance::content::change_version::update_available(source_name))
+                        .tooltip(if is_github_modpack {
+                            SharedString::from(t::instance::content::pakku::update_available())
+                        } else {
+                            t::instance::content::change_version::update_available(source_name).into()
+                        })
                         .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
                             cx.stop_propagation();
 
-                            if !click.modifiers().shift {
+                            if !is_github_modpack && !click.modifiers().shift {
                                 open_change_version(click, window, cx);
                                 return;
                             }

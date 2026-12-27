@@ -142,7 +142,24 @@ pub struct PakkuIndexJson {
     pub loader: Loader,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loader_version: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PakkuGithubOrigin>,
     pub files: Vec<PakkuIndexFile>,
+}
+
+/// Where a modpack was downloaded from, used to check for updates
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PakkuGithubOrigin {
+    pub owner: Arc<str>,
+    pub repo: Arc<str>,
+    /// Branch, tag or commit. The default branch is used if this is `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<Arc<str>>,
+    /// Folder of the modpack inside of the repository
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Arc<str>>,
+    /// The commit that is installed
+    pub commit: Arc<str>,
 }
 
 impl PakkuIndexJson {

@@ -234,6 +234,10 @@ pub enum MessageToBackend {
         file: PathBuf,
         modal_action: ModalAction,
     },
+    CreateInstanceFromGithub {
+        link: Arc<str>,
+        modal_action: ModalAction,
+    },
     DownloadAllMetadata,
     UpdateCheck {
         instance: InstanceID,

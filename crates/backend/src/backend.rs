@@ -1094,7 +1094,7 @@ impl BackendState {
                     }
                     Some(files)
                 },
-                ContentType::PakkuModpack { files } => Some(files),
+                ContentType::PakkuModpack { files, .. } => Some(files),
                 _ => {
                     let path = &summary.relative_path;
 
@@ -1334,7 +1334,7 @@ impl BackendState {
                 }
 
                 (files.to_vec(), ContentSource::Manual)
-            } else if let ContentType::PakkuModpack { files } = &summary.content_summary.extra {
+            } else if let ContentType::PakkuModpack { files, .. } = &summary.content_summary.extra {
                 (files.to_vec(), ContentSource::Manual)
             } else {
                 return false;
