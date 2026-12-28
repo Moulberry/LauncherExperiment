@@ -330,7 +330,7 @@ async fn import_accounts_from_atlauncher(
         let now = chrono::Utc::now();
 
         if let Ok(expiry) = DateTime::from_str(&account.access_token_expires_at)
-            && expiry < now
+            && expiry > now
         {
             non_default_creds = true;
             credentials.access_token = Some(TokenWithExpiry {
@@ -339,7 +339,7 @@ async fn import_accounts_from_atlauncher(
             });
         }
         if let Ok(expiry) = DateTime::from_str(&account.xsts_auth.not_after)
-            && expiry < now
+            && expiry > now
         {
             non_default_creds = true;
             credentials.xsts = Some(XstsToken {

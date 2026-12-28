@@ -6,7 +6,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use auth::{credentials::AccountCredentials, models::MinecraftAccessToken, secret::PlatformSecretStorage};
+use auth::{
+    credentials::AccountCredentials,
+    models::MinecraftAccessToken,
+    secret::{PlatformSecretStorage, SecretStorageError},
+};
 use bridge::{
     install::{ContentDownload, ContentInstall, ContentInstallFile, ContentInstallPath, InstallTarget},
     instance::{ContentFolder, ContentSummary, ContentType, InstanceContentID, InstanceContentSummary, InstanceID},
@@ -44,7 +48,7 @@ use ustr::Ustr;
 use uuid::Uuid;
 
 use crate::{
-    BackendState, CachedMinecraftProfile, LoginError,
+    BackendState, CachedMinecraftProfile, LoginError, LoginFlowError,
     account::BackendAccount,
     arcfactory::ArcStrFactory,
     fs::FolderChanges,
@@ -2036,9 +2040,9 @@ impl BackendState {
                 tracker.set_count(4);
                 tracker.set_finished(ProgressTrackerFinishType::Normal);
             },
-            MessageToBackend::AddNewAccount { modal_action } => {
-                self.login_flow(&modal_action, None).await;
-                modal_action.set_finished();
+            MessageToBackend::AddNewAccount { modal_action } => match self.login_flow(&modal_action, None).await {
+                Ok(_) => modal_action.set_finished(),
+                Err(error) => error.finish_modal(&modal_action),
             },
             MessageToBackend::AddOfflineAccount { name, uuid } => {
                 let mut account_info = self.account_info.write();
@@ -2067,7 +2071,24 @@ impl BackendState {
                 });
             },
             MessageToBackend::DeleteAccount { uuid } => {
+                // Wait for any ongoing login, otherwise it could add the account and credentials back
+                let _permit = self.login_semaphore.acquire().await;
+
+                let deleted_credentials = match self.get_secret_storage().await {
+                    Ok(secret_storage) => secret_storage.delete_credentials(uuid).await.map_err(|err| err.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                self.cached_minecraft_profiles.write().remove(&uuid);
+
                 let mut account_info = self.account_info.write();
+
+                if let Err(error) = deleted_credentials {
+                    log::warn!("Unable to delete credentials from keychain: {error}");
+                    // Offline accounts don't normally have any credentials to delete
+                    if account_info.get().accounts.get(&uuid).is_some_and(|account| !account.offline) {
+                        self.send.send_warning("Unable to delete account credentials from keychain");
+                    }
+                }
 
                 account_info.modify(|account_info| {
                     account_info.accounts.shift_remove(&uuid);
@@ -2631,8 +2652,10 @@ impl BackendState {
                 }
             },
             MessageToBackend::Login { account, modal_action } => {
-                self.login_flow(&modal_action, Some(account)).await;
-                modal_action.set_finished();
+                match self.login_flow(&modal_action, Some(account)).await {
+                    Ok(_) => modal_action.set_finished(),
+                    Err(error) => error.finish_modal(&modal_action),
+                }
             },
             MessageToBackend::Quit => {
                 self.should_quit.store(true, Ordering::Relaxed);
@@ -2701,9 +2724,12 @@ impl BackendState {
             }
         }
 
-        let Some(login_info) = self.get_login_info(&modal_action, configuration.preferred_account).await else {
-            modal_action.set_finished_with_error("Unable to log in to Minecraft account".into());
-            return;
+        let login_info = match self.get_login_info(&modal_action, configuration.preferred_account).await {
+            Ok(login_info) => login_info,
+            Err(error) => {
+                error.finish_modal(&modal_action);
+                return;
+            },
         };
 
         if modal_action.get_finished_at().is_some() || modal_action.has_requested_cancel() {
@@ -2883,7 +2909,7 @@ impl BackendState {
             }
         }
 
-        let secret_storage = self.get_secret_storage(None).await?;
+        let secret_storage = self.get_secret_storage().await.ok()?;
         let credentials = secret_storage.read_credentials(account).await.ok().flatten().unwrap_or_default();
 
         Some(self.noninteractive_login_flow_inner(account, credentials).await?.0)
@@ -2895,7 +2921,7 @@ impl BackendState {
     ) -> Option<(MinecraftProfileResponse, MinecraftAccessToken)> {
         let _permit = self.login_semaphore.acquire().await;
 
-        let secret_storage = self.get_secret_storage(None).await?;
+        let secret_storage = self.get_secret_storage().await.ok()?;
         let credentials = secret_storage.read_credentials(account).await.ok().flatten().unwrap_or_default();
 
         if let Some(access_token) = credentials.access_token()
@@ -2920,13 +2946,15 @@ impl BackendState {
             return None;
         }
 
-        let secret_storage = self.get_secret_storage(None).await?;
+        let secret_storage = self.get_secret_storage().await.ok()?;
 
         let (profile, access_token) = match login_result {
             Ok(login_result) => login_result,
             Err(ref err) => {
                 log::error!("Error logging in: {err}");
-                let _ = secret_storage.delete_credentials(account).await;
+                if err.is_credentials_rejected() {
+                    let _ = secret_storage.delete_credentials(account).await;
+                }
                 return None;
             },
         };
@@ -2948,28 +2976,27 @@ impl BackendState {
         Some((profile, access_token))
     }
 
-    pub async fn get_secret_storage(&self, modal_action: Option<&ModalAction>) -> Option<&PlatformSecretStorage> {
-        match self.secret_storage.get_or_init(PlatformSecretStorage::new).await {
-            Ok(secret_storage) => Some(secret_storage),
-            Err(error) => {
-                log::error!("Error initializing secret storage: {error}");
-                if let Some(modal_action) = modal_action {
-                    modal_action.set_finished_with_error(format!("Error initializing secret storage: {error}").into());
-                }
-                return None;
-            },
+    pub async fn get_secret_storage(&self) -> Result<&PlatformSecretStorage, &SecretStorageError> {
+        let secret_storage = self.secret_storage.get_or_init(PlatformSecretStorage::new).await.as_ref();
+        if let Err(error) = secret_storage {
+            log::error!("Error initializing secret storage: {error}");
         }
+        secret_storage
     }
 
     pub async fn login_flow(
         &self,
         modal_action: &ModalAction,
         selected_account: Option<Uuid>,
-    ) -> Option<(MinecraftProfileResponse, MinecraftAccessToken)> {
+    ) -> Result<(MinecraftProfileResponse, MinecraftAccessToken), LoginFlowError> {
+        let storage_error = |error: &SecretStorageError| {
+            LoginFlowError::Failed(format!("Error initializing secret storage: {error}").into())
+        };
+
         let _permit = self.login_semaphore.acquire().await;
 
         let mut credentials = if let Some(selected_account) = selected_account {
-            let secret_storage = self.get_secret_storage(Some(modal_action)).await?;
+            let secret_storage = self.get_secret_storage().await.map_err(storage_error)?;
 
             match secret_storage.read_credentials(selected_account).await {
                 Ok(credentials) => credentials.unwrap_or_default(),
@@ -2990,7 +3017,7 @@ impl BackendState {
         {
             let now = Instant::now();
             if now >= cached_profile.not_before && now < cached_profile.not_after {
-                return Some((cached_profile.profile.clone(), access_token));
+                return Ok((cached_profile.profile.clone(), access_token));
             }
         }
 
@@ -2998,12 +3025,11 @@ impl BackendState {
 
         let login_result = self.login(&mut credentials, Some(&login_tracker), Some(&modal_action)).await;
 
-        if matches!(login_result, Err(LoginError::CancelledByUser)) {
-            modal_action.set_finished();
-            return None;
+        if login_result.is_err() && modal_action.has_requested_cancel() {
+            return Err(LoginFlowError::Cancelled);
         }
 
-        let secret_storage = self.get_secret_storage(Some(modal_action)).await?;
+        let secret_storage = self.get_secret_storage().await.map_err(storage_error)?;
 
         let (profile, access_token) = match login_result {
             Ok(login_result) => {
@@ -3013,13 +3039,14 @@ impl BackendState {
             Err(ref err) => {
                 log::error!("Error logging in: {err}");
 
-                if let Some(selected_account) = selected_account {
+                if let Some(selected_account) = selected_account
+                    && err.is_credentials_rejected()
+                {
                     let _ = secret_storage.delete_credentials(selected_account).await;
                 }
 
                 login_tracker.set_finished(ProgressTrackerFinishType::Error);
-                modal_action.set_finished_with_error(format!("Error logging in: {}", &err).into());
-                return None;
+                return Err(LoginFlowError::Failed(format!("Error logging in: {err}").into()));
             },
         };
 
@@ -3042,7 +3069,7 @@ impl BackendState {
             );
         }
 
-        Some((profile, access_token))
+        Ok((profile, access_token))
     }
 
     pub fn update_account_info_with_profile(&self, profile: &MinecraftProfileResponse, select: bool) {

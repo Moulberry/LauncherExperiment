@@ -1759,7 +1759,7 @@ impl BackendState {
         &self,
         modal_action: &ModalAction,
         instance_account: Option<Uuid>,
-    ) -> Option<MinecraftLoginInfo> {
+    ) -> Result<MinecraftLoginInfo, LoginFlowError> {
         let selected_account_with_name = {
             let mut account_info = self.account_info.write();
             let account_info = account_info.get();
@@ -1767,7 +1767,7 @@ impl BackendState {
             if let Some(uuid) = instance_account.or(account_info.selected_account) {
                 if let Some(account) = account_info.accounts.get(&uuid) {
                     if account.offline {
-                        return Some(MinecraftLoginInfo {
+                        return Ok(MinecraftLoginInfo {
                             uuid,
                             username: account.username.clone(),
                             access_token: None,
@@ -1783,20 +1783,23 @@ impl BackendState {
         };
 
         let selected_account = selected_account_with_name.as_ref().map(|v| v.0);
-        let Some((profile, access_token)) = self.login_flow(modal_action, selected_account).await else {
-            if let Some((uuid, username)) = selected_account_with_name {
+        let (profile, access_token) = match self.login_flow(modal_action, selected_account).await {
+            Ok(login) => login,
+            Err(LoginFlowError::Failed(error)) => {
+                let Some((uuid, username)) = selected_account_with_name else {
+                    return Err(LoginFlowError::Failed(error));
+                };
                 self.send.send_error("Unable to log into Minecraft account, using offline mode...");
-                return Some(MinecraftLoginInfo {
+                return Ok(MinecraftLoginInfo {
                     uuid,
                     username,
                     access_token: None,
                 });
-            }
-
-            return None;
+            },
+            Err(LoginFlowError::Cancelled) => return Err(LoginFlowError::Cancelled),
         };
 
-        Some(MinecraftLoginInfo {
+        Ok(MinecraftLoginInfo {
             uuid: profile.id,
             username: profile.name.clone(),
             access_token: Some(access_token),
@@ -1989,6 +1992,34 @@ pub enum LoginError {
     CancelledByUser,
 }
 
+impl LoginError {
+    /// Whether the credentials themselves were rejected, as opposed to the login failing
+    /// for a reason which may be temporary (no connection, server errors, rate limits, etc.)
+    pub fn is_credentials_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::MsaAuthorizationError(MsaAuthorizationError::InvalidGrant)
+                | Self::XboxAuthenticateError(XboxAuthenticateError::NonOkHttpStatus(StatusCode::UNAUTHORIZED))
+        )
+    }
+}
+
+/// Reason that `BackendState::login_flow` didn't log in. The caller decides how to finish the modal
+#[derive(Debug)]
+pub enum LoginFlowError {
+    Cancelled,
+    Failed(Arc<str>),
+}
+
+impl LoginFlowError {
+    pub fn finish_modal(self, modal_action: &ModalAction) {
+        match self {
+            Self::Cancelled => modal_action.set_finished(),
+            Self::Failed(error) => modal_action.set_finished_with_error(error),
+        }
+    }
+}
+
 pub struct PrelaunchModCopy {
     path: SafePath,
     source: PrelaunchModCopySource,
@@ -1997,4 +2028,22 @@ pub struct PrelaunchModCopy {
 enum PrelaunchModCopySource {
     FromContentLibrary { hash: [u8; 20] },
     FromBytes { bytes: Arc<[u8]> },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rejected_credentials_are_discarded() {
+        let status = |status| LoginError::from(XboxAuthenticateError::NonOkHttpStatus(status));
+
+        assert!(LoginError::from(MsaAuthorizationError::InvalidGrant).is_credentials_rejected());
+        assert!(status(StatusCode::UNAUTHORIZED).is_credentials_rejected());
+
+        assert!(!status(StatusCode::TOO_MANY_REQUESTS).is_credentials_rejected());
+        assert!(!status(StatusCode::SERVICE_UNAVAILABLE).is_credentials_rejected());
+        assert!(!LoginError::from(MsaAuthorizationError::InternalError).is_credentials_rejected());
+        assert!(!LoginError::CancelledByUser.is_credentials_rejected());
+    }
 }

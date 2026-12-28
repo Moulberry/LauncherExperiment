@@ -376,7 +376,7 @@ async fn import_accounts_from_multimc(
                     credentials.msa_refresh_force_client_id = Some(msa_client_id);
                 }
                 if let Some(exp) = DateTime::from_timestamp_secs(exp)
-                    && exp < now
+                    && exp > now
                 {
                     non_default_creds = true;
                     credentials.msa_access = Some(TokenWithExpiry {
@@ -389,7 +389,7 @@ async fn import_accounts_from_multimc(
                 && let Some(exp) = xbl.exp
             {
                 if let Some(exp) = DateTime::from_timestamp_secs(exp)
-                    && exp < now
+                    && exp > now
                 {
                     non_default_creds = true;
                     credentials.xbl = Some(TokenWithExpiry {
@@ -404,7 +404,7 @@ async fn import_accounts_from_multimc(
                 && let Some(uhs) = extra.uhs
             {
                 if let Some(exp) = DateTime::from_timestamp_secs(exp)
-                    && exp < now
+                    && exp > now
                 {
                     non_default_creds = true;
                     credentials.xsts = Some(XstsToken {
@@ -418,7 +418,7 @@ async fn import_accounts_from_multimc(
                 && let Some(exp) = ygg.exp
             {
                 if let Some(exp) = DateTime::from_timestamp_secs(exp)
-                    && exp < now
+                    && exp > now
                 {
                     non_default_creds = true;
                     credentials.access_token = Some(TokenWithExpiry {
