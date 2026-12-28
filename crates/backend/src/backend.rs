@@ -22,7 +22,7 @@ use bridge::{
         ContentFolder, ContentType, InstanceContentSummary, InstanceID, InstancePath, ModpackFile, ModpackFileSource,
     },
     manual_download::ManualCurseforgeDownload,
-    message::{EmbeddedOrRaw, MessageToFrontend},
+    message::{EmbeddedOrRaw, MessageToBackend, MessageToFrontend},
     modal_action::{ModalAction, ModalActionVisitUrl, ProgressTracker, ProgressTrackerFinishType},
     quit::QuitCoordinator,
     safe_path::SafePath,
@@ -42,12 +42,16 @@ use schema::{
     minecraft_profile::MinecraftProfileResponse,
 };
 use strum::IntoEnumIterator;
-use tokio::sync::{OnceCell, Semaphore, mpsc::Receiver};
+use tokio::sync::{
+    OnceCell, Semaphore,
+    mpsc::{Receiver, UnboundedReceiver, UnboundedSender},
+};
 use ustr::Ustr;
 use uuid::Uuid;
 
 use crate::{
     account::{BackendAccountInfo, MinecraftLoginInfo},
+    backend_handler::PendingLaunch,
     curseforge_manual_download::ManualCurseforgeDownloadSession,
     directories::LauncherDirectories,
     id_slab::IdSlab,
@@ -219,6 +223,9 @@ pub fn start(
     // Load accounts
     let account_info = Persistent::load(directories.accounts_json.clone());
 
+    let (account_request_send, account_request_recv) = tokio::sync::mpsc::unbounded_channel();
+    let (pending_launch_send, pending_launch_recv) = tokio::sync::mpsc::unbounded_channel();
+
     let state = BackendState {
         self_handle,
         send: send.clone(),
@@ -233,6 +240,8 @@ pub fn start(
         config: Arc::new(Mutex::new(config)),
         secret_storage,
         login_semaphore: Arc::new(Semaphore::new(1)),
+        account_request_send,
+        pending_launch_send,
         cached_minecraft_profiles: Default::default(),
         skin_manager: Default::default(),
         server_list_pinger: Arc::new(ServerListPinger::new()),
@@ -249,7 +258,7 @@ pub fn start(
         state.load_all_instances().await;
     });
 
-    runtime.spawn(state.start(recv, watcher_rx));
+    runtime.spawn(state.start(recv, watcher_rx, account_request_recv, pending_launch_recv));
 
     std::mem::forget(runtime);
 }
@@ -311,6 +320,10 @@ pub struct BackendState {
     pub config: Arc<Mutex<Persistent<BackendConfig>>>,
     pub secret_storage: Arc<OnceCell<Result<PlatformSecretStorage, SecretStorageError>>>,
     pub login_semaphore: Arc<Semaphore>,
+    /// Requests which may need to wait for a login, handled in order without blocking the main loop
+    pub account_request_send: UnboundedSender<MessageToBackend>,
+    /// Launches which have finished logging in, to be continued on the main loop
+    pub pending_launch_send: UnboundedSender<PendingLaunch>,
     pub cached_minecraft_profiles: Arc<RwLock<FxHashMap<Uuid, CachedMinecraftProfile>>>,
     pub skin_manager: Arc<RwLock<SkinManager>>,
     pub server_list_pinger: Arc<ServerListPinger>,
@@ -346,7 +359,13 @@ impl BackendState {
         self.manual_curseforge_downloads.start(files, self).await;
     }
 
-    async fn start(self, recv: BackendReceiver, watcher_rx: Receiver<notify_debouncer_full::DebounceEventResult>) {
+    async fn start(
+        self,
+        recv: BackendReceiver,
+        watcher_rx: Receiver<notify_debouncer_full::DebounceEventResult>,
+        account_request_recv: UnboundedReceiver<MessageToBackend>,
+        pending_launch_recv: UnboundedReceiver<PendingLaunch>,
+    ) {
         log::info!("Starting backend");
 
         tokio::task::spawn(crate::update::check_for_updates(
@@ -357,7 +376,7 @@ impl BackendState {
         // Pre-fetch version manifest
         self.meta.preload(MinecraftVersionManifestMetadataItem);
 
-        Arc::new(self).handle(recv, watcher_rx).await;
+        Arc::new(self).handle(recv, watcher_rx, account_request_recv, pending_launch_recv).await;
     }
 
     pub async fn load_all_instances(&self) {
@@ -525,7 +544,23 @@ impl BackendState {
         self: Arc<Self>,
         mut backend_recv: BackendReceiver,
         mut watcher_rx: Receiver<notify_debouncer_full::DebounceEventResult>,
+        mut account_request_recv: UnboundedReceiver<MessageToBackend>,
+        mut pending_launch_recv: UnboundedReceiver<PendingLaunch>,
     ) {
+        let (finish_account_requests, mut finish_recv) = tokio::sync::oneshot::channel::<()>();
+        let account_requests = tokio::task::spawn({
+            let backend = self.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(request) = account_request_recv.recv() => backend.handle_account_request(request).await,
+                        _ = &mut finish_recv => break,
+                    }
+                }
+            }
+        });
+
         let mut interval = tokio::time::interval(Duration::from_millis(1000));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tokio::pin!(interval);
@@ -548,6 +583,9 @@ impl BackendState {
                         break;
                     }
                 },
+                Some(pending_launch) = pending_launch_recv.recv() => {
+                    self.continue_launch(pending_launch).await;
+                },
                 event = watcher_rx.recv() => {
                     if let Some(event) = event {
                         self.handle_filesystem(event).await;
@@ -564,7 +602,8 @@ impl BackendState {
                 }
             }
 
-            if self.should_quit.load(Ordering::Relaxed) {
+            // Launches that are still logging in are finished before quitting
+            if self.should_quit.load(Ordering::Relaxed) && !self.is_any_instance_launching() {
                 while let Some(message) = backend_recv.try_recv() {
                     self.handle_message(message).await;
                 }
@@ -573,7 +612,21 @@ impl BackendState {
             }
         }
 
+        // Give pending changes (e.g. applying a skin) a chance to finish
+        drop(finish_account_requests);
+        if tokio::time::timeout(Duration::from_secs(5), account_requests).await.is_err() {
+            log::warn!("Timed out waiting for account requests to finish");
+        }
+
         self.send.send(MessageToFrontend::Quit);
+    }
+
+    fn is_any_instance_launching(&self) -> bool {
+        self.instance_state
+            .read()
+            .instances
+            .iter()
+            .any(|instance| instance.launch_keepalive.as_ref().is_some_and(|keepalive| keepalive.is_alive()))
     }
 
     fn handle_tick(&self) {
