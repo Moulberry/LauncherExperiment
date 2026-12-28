@@ -160,6 +160,13 @@ impl ContentFolder {
             ContentFolder::Shaders => "shaderpacks",
         }
     }
+
+    /// Splits a path relative to `.minecraft` into its content folder and the path relative to that folder
+    pub fn split_from_path(path: &SafePath) -> Option<(Self, SafePath)> {
+        let first_folder = path.first_folder()?;
+        let folder = Self::from_folder_name(first_folder)?;
+        Some((folder, path.with_striped_prefix(first_folder)?))
+    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
@@ -244,13 +251,8 @@ impl ModpackFilePath {
     pub fn as_instance_path(&self, summary: Option<&ContentSummary>) -> Option<InstancePath> {
         match self {
             ModpackFilePath::Path(path) => {
-                if let Some(first_folder) = path.first_folder() {
-                    if let Some(folder) = ContentFolder::from_folder_name(first_folder) {
-                        return Some(InstancePath::InContentFolder {
-                            folder,
-                            path: path.clone(),
-                        });
-                    }
+                if let Some((folder, path)) = ContentFolder::split_from_path(path) {
+                    return Some(InstancePath::InContentFolder { folder, path });
                 }
                 Some(InstancePath::InDotMinecraft(path.clone()))
             },
@@ -267,13 +269,11 @@ impl ModpackFilePath {
     pub fn as_content_install_path(&self) -> ContentInstallPath {
         match self {
             ModpackFilePath::Path(path) => {
-                if let Some(first_folder) = path.first_folder() {
-                    if let Some(folder) = ContentFolder::from_folder_name(first_folder) {
-                        return ContentInstallPath::InContentFolder {
-                            folder: Some(folder),
-                            path: Some(path.clone()),
-                        };
-                    }
+                if let Some((folder, path)) = ContentFolder::split_from_path(path) {
+                    return ContentInstallPath::InContentFolder {
+                        folder: Some(folder),
+                        path: Some(path),
+                    };
                 }
                 ContentInstallPath::InDotMinecraft(path.clone())
             },
@@ -471,5 +471,61 @@ impl ContentUpdateContext {
 
     pub fn can_update(&self, loader: Loader, version: &'static str) -> bool {
         self.for_loader == loader && self.for_version == version && self.status.can_update()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn modpack_path(path: &str) -> ModpackFilePath {
+        ModpackFilePath::Path(SafePath::new(path).unwrap())
+    }
+
+    #[test]
+    fn modpack_paths_are_relative_to_content_folder() {
+        for (input, expected_folder, expected_path) in [
+            ("mods/foo.jar", ContentFolder::Mods, "foo.jar"),
+            ("mods/nested/foo.jar", ContentFolder::Mods, "nested/foo.jar"),
+            ("mods/mods/foo.jar", ContentFolder::Mods, "mods/foo.jar"),
+            ("resourcepacks/foo.zip", ContentFolder::ResourcePacks, "foo.zip"),
+            ("shaderpacks/foo.zip", ContentFolder::Shaders, "foo.zip"),
+        ] {
+            let expected_path = SafePath::new(expected_path).unwrap();
+
+            assert_eq!(
+                modpack_path(input).as_instance_path(None),
+                Some(InstancePath::InContentFolder {
+                    folder: expected_folder,
+                    path: expected_path.clone(),
+                }),
+                "{input}"
+            );
+
+            let ContentInstallPath::InContentFolder { folder, path } = modpack_path(input).as_content_install_path()
+            else {
+                panic!("{input} should be in a content folder");
+            };
+            assert_eq!(folder, Some(expected_folder), "{input}");
+            assert_eq!(path, Some(expected_path), "{input}");
+        }
+    }
+
+    #[test]
+    fn other_modpack_paths_are_relative_to_dot_minecraft() {
+        for input in ["config/foo.toml", "options.txt", "config/mods/foo.json", "mods"] {
+            let expected_path = SafePath::new(input).unwrap();
+
+            assert_eq!(
+                modpack_path(input).as_instance_path(None),
+                Some(InstancePath::InDotMinecraft(expected_path.clone())),
+                "{input}"
+            );
+
+            let ContentInstallPath::InDotMinecraft(path) = modpack_path(input).as_content_install_path() else {
+                panic!("{input} should be in .minecraft");
+            };
+            assert_eq!(path, expected_path, "{input}");
+        }
     }
 }
