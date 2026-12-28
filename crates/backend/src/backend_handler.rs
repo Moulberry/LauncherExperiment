@@ -2064,6 +2064,7 @@ impl BackendState {
                             message: format!("Open {}", url).into(),
                             url: url.into(),
                             prevent_auto_finish: true,
+                            show_url: false,
                         });
                         modal_action.set_finished();
                     } else {

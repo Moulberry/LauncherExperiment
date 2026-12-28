@@ -8,7 +8,9 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme, Disableable, WindowExt,
     button::{Button, ButtonVariant, ButtonVariants},
+    clipboard::Clipboard,
     dialog::DialogTitle,
+    h_flex,
     notification::Notification,
     v_flex,
 };
@@ -97,79 +99,101 @@ impl ModalRoot {
     fn render_modal(&self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
 
-        let (content, footer, confirm_to_dismiss, opacity) =
-            if let Some(error) = self.modal_action.get_error_message() {
-                let error_widget = ErrorAlert::new(self.error_title.clone(), error.clone().into());
-                let dismiss = Button::new("ok").label(t::common::ok()).on_click(|_, window, _| window.remove_window());
+        let (content, footer, confirm_to_dismiss, opacity) = if let Some(error) = self.modal_action.get_error_message()
+        {
+            let error_widget = ErrorAlert::new(self.error_title.clone(), error.clone().into());
+            let dismiss = Button::new("ok").label(t::common::ok()).on_click(|_, window, _| window.remove_window());
 
-                (error_widget.into_any_element(), dismiss.into_any_element(), true, 1.0)
-            } else {
-                if self.modal_action.refcnt() <= 1 {
-                    self.modal_action.set_finished();
-                }
+            (error_widget.into_any_element(), dismiss.into_any_element(), true, 1.0)
+        } else {
+            if self.modal_action.refcnt() <= 1 {
+                self.modal_action.set_finished();
+            }
 
-                let visit_url = self.modal_action.get_visit_url();
+            let visit_url = self.modal_action.get_visit_url();
 
-                let mut is_finishing = false;
-                let mut modal_opacity = 1.0;
-                let mut elapsed_modal = 0.0;
-                if let Some(finished_at) = self.modal_action.get_finished_at() {
-                    is_finishing = true;
+            let mut is_finishing = false;
+            let mut modal_opacity = 1.0;
+            let mut elapsed_modal = 0.0;
+            if let Some(finished_at) = self.modal_action.get_finished_at() {
+                is_finishing = true;
 
-                    let prevent_finish = visit_url.as_ref().map(|v| v.prevent_auto_finish).unwrap_or(false);
+                let prevent_finish = visit_url.as_ref().map(|v| v.prevent_auto_finish).unwrap_or(false);
 
-                    if !prevent_finish {
-                        elapsed_modal = finished_at.elapsed().as_secs_f32();
-                        window.request_animation_frame();
-                        if elapsed_modal >= 2.0 {
-                            window.remove_window();
-                            modal_opacity = 0.0;
-                        } else if elapsed_modal >= 1.0 {
-                            modal_opacity = 2.0 - elapsed_modal;
-                        }
+                if !prevent_finish {
+                    elapsed_modal = finished_at.elapsed().as_secs_f32();
+                    window.request_animation_frame();
+                    if elapsed_modal >= 2.0 {
+                        window.remove_window();
+                        modal_opacity = 0.0;
+                    } else if elapsed_modal >= 1.0 {
+                        modal_opacity = 2.0 - elapsed_modal;
                     }
                 }
+            }
 
-                let (mut progress_entries, needs_animation) =
-                    render_progress_trackers(&self.modal_action, elapsed_modal);
+            let (mut progress_entries, needs_animation) = render_progress_trackers(&self.modal_action, elapsed_modal);
 
-                if needs_animation {
-                    window.request_animation_frame();
-                }
+            if needs_animation {
+                window.request_animation_frame();
+            }
 
-                if let Some(visit_url) = visit_url {
-                    let message = SharedString::new(Arc::clone(&visit_url.message));
-                    let url = Arc::clone(&visit_url.url);
-                    progress_entries.push(div().p_3().child(
-                        Button::new("visit").info().icon(PandoraIcon::Globe).label(message).on_click(
+            if let Some(visit_url) = visit_url {
+                let message = SharedString::new(Arc::clone(&visit_url.message));
+                let url = Arc::clone(&visit_url.url);
+                let copyable_url = visit_url.show_url.then(|| {
+                    let url = SharedString::new(Arc::clone(&url));
+                    v_flex()
+                        .gap_1()
+                        .text_sm()
+                        .child(div().text_color(theme.muted_foreground).child(t::login::copy_url()))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.border)
+                                // Zero base width, so that the long url doesn't widen the window
+                                .child(div().w_0().flex_1().truncate().child(url.clone()))
+                                .child(Clipboard::new("copy-url").value(url)),
+                        )
+                });
+                progress_entries.push(
+                    v_flex()
+                        .p_3()
+                        .gap_3()
+                        .child(Button::new("visit").info().icon(PandoraIcon::Globe).label(message).on_click(
                             move |_, _, cx| {
                                 cx.open_url(&url);
                             },
-                        ),
-                    ));
-                }
+                        ))
+                        .children(copyable_url),
+                );
+            }
 
-                let progress = v_flex().gap_2().children(progress_entries);
+            let progress = v_flex().gap_2().children(progress_entries);
 
-                if is_finishing {
-                    if self.modal_action.has_requested_cancel() {
-                        window.remove_window();
-                    }
-                    let dismiss = Button::new("ok")
-                        .with_variant(ButtonVariant::Secondary)
-                        .label(t::common::ok())
-                        .on_action(move |&crate::Confirm, window, _| window.remove_window())
-                        .on_click(|_, window, _| window.remove_window());
-                    (progress.into_any_element(), dismiss.into_any_element(), true, modal_opacity)
-                } else {
-                    let cancel = self.modal_action.request_cancel.clone();
-                    let cancel = Button::new("cancel")
-                        .disabled(self.modal_action.has_requested_cancel())
-                        .label(t::common::cancel())
-                        .on_click(move |_, _, _| cancel.cancel());
-                    (progress.into_any_element(), cancel.into_any_element(), false, modal_opacity)
+            if is_finishing {
+                if self.modal_action.has_requested_cancel() {
+                    window.remove_window();
                 }
-            };
+                let dismiss = Button::new("ok")
+                    .with_variant(ButtonVariant::Secondary)
+                    .label(t::common::ok())
+                    .on_action(move |&crate::Confirm, window, _| window.remove_window())
+                    .on_click(|_, window, _| window.remove_window());
+                (progress.into_any_element(), dismiss.into_any_element(), true, modal_opacity)
+            } else {
+                let cancel = self.modal_action.request_cancel.clone();
+                let cancel = Button::new("cancel")
+                    .disabled(self.modal_action.has_requested_cancel())
+                    .label(t::common::cancel())
+                    .on_click(move |_, _, _| cancel.cancel());
+                (progress.into_any_element(), cancel.into_any_element(), false, modal_opacity)
+            }
+        };
 
         let cancel = self.modal_action.request_cancel.clone();
         v_flex()

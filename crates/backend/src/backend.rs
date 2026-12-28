@@ -787,6 +787,7 @@ impl BackendState {
                         message: "Login with Microsoft".into(),
                         url: pending.url.as_str().into(),
                         prevent_auto_finish: false,
+                        show_url: true,
                     });
                     self.send.send(MessageToFrontend::Refresh);
 

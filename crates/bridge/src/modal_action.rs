@@ -33,6 +33,8 @@ pub struct ModalActionVisitUrl {
     pub message: Arc<str>,
     pub url: Arc<str>,
     pub prevent_auto_finish: bool,
+    /// Show the url with a copy button, so it can be opened in a different browser
+    pub show_url: bool,
 }
 
 #[derive(Default)]
