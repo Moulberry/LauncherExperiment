@@ -6,7 +6,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use auth::{credentials::AccountCredentials, models::MinecraftAccessToken, secret::PlatformSecretStorage};
+use auth::{
+    credentials::AccountCredentials,
+    models::MinecraftAccessToken,
+    secret::{PlatformSecretStorage, SecretStorageError},
+};
 use bridge::{
     install::{ContentDownload, ContentInstall, ContentInstallFile, ContentInstallPath, InstallTarget},
     instance::{ContentFolder, ContentSummary, ContentType, InstanceContentID, InstanceContentSummary, InstanceID},
@@ -44,8 +48,8 @@ use ustr::Ustr;
 use uuid::Uuid;
 
 use crate::{
-    BackendState, CachedMinecraftProfile, LoginError,
-    account::BackendAccount,
+    BackendState, CachedMinecraftProfile, LoginError, LoginFlowError,
+    account::{BackendAccount, MinecraftLoginInfo},
     arcfactory::ArcStrFactory,
     fs::FolderChanges,
     instance::Instance,
@@ -71,6 +75,38 @@ use crate::{
 
 fn pakku_error_message(error: PakkuError) -> Arc<str> {
     error.to_string().into()
+}
+
+/// Marks an instance as launching, and cleans up once the launch has finished or failed
+struct LaunchGuard {
+    backend: Arc<BackendState>,
+    id: InstanceID,
+    modal_action: ModalAction,
+    keepalive: Option<KeepAlive>,
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        self.modal_action.set_finished();
+        self.keepalive.take();
+        if let Some(instance) = self.backend.instance_state.write().instances.get_mut(self.id) {
+            if let Some(launch_keepalive) = &instance.launch_keepalive
+                && !launch_keepalive.is_alive()
+            {
+                instance.launch_keepalive = None;
+            }
+            self.backend.restore_mods_folder_if_stopped(instance);
+            self.backend.send.send(instance.create_modify_message());
+        }
+    }
+}
+
+/// A launch which has finished logging in
+pub struct PendingLaunch {
+    guard: LaunchGuard,
+    quick_play: Option<QuickPlayLaunch>,
+    live_game_output: Option<tokio::sync::oneshot::Sender<tokio::sync::mpsc::UnboundedReceiver<GameOutputMsg>>>,
+    login_info: MinecraftLoginInfo,
 }
 
 impl BackendState {
@@ -709,7 +745,7 @@ impl BackendState {
                 }
 
                 if let Some(id) = id {
-                    self.start_instance(id, quick_play, None, Default::default()).await
+                    self.start_instance(id, quick_play, None, Default::default())
                 }
             },
             MessageToBackend::StartInstance {
@@ -717,7 +753,7 @@ impl BackendState {
                 quick_play,
                 live_game_output,
                 modal_action,
-            } => self.start_instance(id, quick_play, live_game_output, modal_action).await,
+            } => self.start_instance(id, quick_play, live_game_output, modal_action),
             MessageToBackend::StartQuickplayInstance {
                 preset,
                 minecraft_version,
@@ -725,10 +761,19 @@ impl BackendState {
                 live_game_output,
                 modal_action,
             } => {
+                let already_launching = self.instance_state.read().instances.iter().any(|instance| {
+                    instance.name == schema::quickplay::INSTANCE_NAME
+                        && instance.launch_keepalive.as_ref().is_some_and(|keepalive| keepalive.is_alive())
+                });
+                if already_launching {
+                    modal_action.set_finished_with_error("Can't launch instance, already launching".into());
+                    return;
+                }
+
                 let Some(id) = self.setup_quickplay_instance(preset, minecraft_version, &modal_action).await else {
                     return;
                 };
-                self.start_instance(id, quick_play, live_game_output, modal_action).await
+                self.start_instance(id, quick_play, live_game_output, modal_action)
             },
             MessageToBackend::SetContentEnabled {
                 id,
@@ -2019,6 +2064,7 @@ impl BackendState {
                             message: format!("Open {}", url).into(),
                             url: url.into(),
                             prevent_auto_finish: true,
+                            show_url: false,
                         });
                         modal_action.set_finished();
                     } else {
@@ -2037,8 +2083,7 @@ impl BackendState {
                 tracker.set_finished(ProgressTrackerFinishType::Normal);
             },
             MessageToBackend::AddNewAccount { modal_action } => {
-                self.login_flow(&modal_action, None).await;
-                modal_action.set_finished();
+                self.spawn_login(None, modal_action);
             },
             MessageToBackend::AddOfflineAccount { name, uuid } => {
                 let mut account_info = self.account_info.write();
@@ -2067,14 +2112,29 @@ impl BackendState {
                 });
             },
             MessageToBackend::DeleteAccount { uuid } => {
-                let mut account_info = self.account_info.write();
-
-                account_info.modify(|account_info| {
-                    account_info.accounts.shift_remove(&uuid);
+                // The account must be removed before its credentials, see `save_login`
+                let mut offline = false;
+                self.account_info.write().modify(|account_info| {
+                    if let Some(account) = account_info.accounts.shift_remove(&uuid) {
+                        offline = account.offline;
+                    }
                     if account_info.selected_account == Some(uuid) {
                         account_info.selected_account = None;
                     }
                 });
+                self.cached_minecraft_profiles.write().remove(&uuid);
+
+                let deleted_credentials = match self.get_secret_storage().await {
+                    Ok(secret_storage) => secret_storage.delete_credentials(uuid).await.map_err(|err| err.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                if let Err(error) = deleted_credentials {
+                    log::warn!("Unable to delete credentials from keychain: {error}");
+                    // Offline accounts don't normally have any credentials to delete
+                    if !offline {
+                        self.send.send_warning("Unable to delete account credentials from keychain");
+                    }
+                }
             },
             MessageToBackend::ReorderAccounts { from_index, delta } => {
                 let mut account_info = self.account_info.write();
@@ -2254,147 +2314,11 @@ impl BackendState {
             } => {
                 crate::launcher_import::import_from_other_launcher(self, launcher, import_job, modal_action).await;
             },
-            MessageToBackend::GetAccountSkin { account, result } => {
-                let backend = self.clone();
-                tokio::task::spawn(async move {
-                    let Some(account) = backend.get_minecraft_profile(account).await else {
-                        _ = result.send(AccountSkinResult::NeedsLogin);
-                        return;
-                    };
-
-                    if let Some(skin) = account.active_skin() {
-                        SkinManager::frontend_request(&backend, skin.url.clone(), skin.variant, result);
-                    } else {
-                        _ = result.send(AccountSkinResult::Success {
-                            skin: None,
-                            variant: SkinVariant::Classic,
-                        });
-                    }
-                });
-            },
-            MessageToBackend::SetAccountSkin { account, skin, variant } => {
-                let Some((_, access_token)) = self.noninteractive_login_flow(account).await else {
-                    self.send.send_error("Unable to get access token");
-                    return;
-                };
-
-                let variant_str = match variant {
-                    SkinVariant::Slim => "slim",
-                    _ => "classic",
-                };
-
-                let form = reqwest::multipart::Form::new().text("variant", variant_str).part(
-                    "file",
-                    reqwest::multipart::Part::bytes(skin.to_vec())
-                        .file_name("file.png")
-                        .mime_str("image/png")
-                        .unwrap(),
-                );
-
-                let response = self
-                    .http_client_provider
-                    .client()
-                    .post("https://api.minecraftservices.com/minecraft/profile/skins")
-                    .multipart(form)
-                    .bearer_auth(access_token.secret())
-                    .send()
-                    .await;
-
-                let response = match response {
-                    Ok(response) => response,
-                    Err(err) => {
-                        log::error!("Error while making skin change request: {:?}", err);
-                        self.send.send_error("Error while making skin change request");
-                        return;
-                    },
-                };
-
-                let status = response.status();
-                if status != reqwest::StatusCode::OK {
-                    #[derive(Deserialize)]
-                    struct MojangApiResponse {
-                        #[serde(rename = "errorMessage")]
-                        error_message: String,
-                    }
-                    if let Ok(response) = response.json::<MojangApiResponse>().await {
-                        log::error!("Skin change failed: {}", &response.error_message);
-                        self.send.send_error(format!("Skin change failed: {}", &response.error_message));
-                    } else {
-                        log::error!("Skin change failed with non-200 status code: {}", status);
-                        self.send.send_error(format!("Skin change failed with non-200 status code: {}", status));
-                    }
-                    return;
-                } else if let Ok(profile) = response.json().await {
-                    self.cached_minecraft_profiles
-                        .write()
-                        .insert(account, CachedMinecraftProfile::new(profile));
-                }
-            },
-            MessageToBackend::GetAccountCapes { account, result } => {
-                let backend = self.clone();
-                tokio::task::spawn(async move {
-                    let Some(account) = backend.get_minecraft_profile(account).await else {
-                        _ = result.send(AccountCapesResult::NeedsLogin);
-                        return;
-                    };
-
-                    _ = result.send(AccountCapesResult::Success { capes: account.capes });
-                });
-            },
-            MessageToBackend::SetAccountCape { account, cape } => {
-                let Some((_, access_token)) = self.noninteractive_login_flow(account).await else {
-                    self.send.send_error("Unable to get access token");
-                    return;
-                };
-
-                let request = if let Some(cape) = cape {
-                    #[derive(Serialize)]
-                    struct PutActiveCape {
-                        #[serde(rename = "capeId")]
-                        cape_id: Uuid,
-                    }
-
-                    self.http_client_provider
-                        .client()
-                        .put("https://api.minecraftservices.com/minecraft/profile/capes/active")
-                        .json(&PutActiveCape { cape_id: cape })
-                } else {
-                    self.http_client_provider
-                        .client()
-                        .delete("https://api.minecraftservices.com/minecraft/profile/capes/active")
-                };
-
-                let response = request.bearer_auth(access_token.secret()).send().await;
-
-                let response = match response {
-                    Ok(response) => response,
-                    Err(err) => {
-                        log::error!("Error while making cape change request: {:?}", err);
-                        self.send.send_error("Error while making cape change request");
-                        return;
-                    },
-                };
-
-                let status = response.status();
-                if status != reqwest::StatusCode::OK {
-                    #[derive(Deserialize)]
-                    struct MojangApiResponse {
-                        #[serde(rename = "errorMessage")]
-                        error_message: String,
-                    }
-                    if let Ok(response) = response.json::<MojangApiResponse>().await {
-                        log::error!("Cape change failed: {}", &response.error_message);
-                        self.send.send_error(format!("Cape change failed: {}", &response.error_message));
-                    } else {
-                        log::error!("Cape change failed with non-200 status code: {}", status);
-                        self.send.send_error(format!("Cape change failed with non-200 status code: {}", status));
-                    }
-                    return;
-                } else if let Ok(profile) = response.json().await {
-                    self.cached_minecraft_profiles
-                        .write()
-                        .insert(account, CachedMinecraftProfile::new(profile));
-                }
+            message @ (MessageToBackend::GetAccountSkin { .. }
+            | MessageToBackend::SetAccountSkin { .. }
+            | MessageToBackend::GetAccountCapes { .. }
+            | MessageToBackend::SetAccountCape { .. }) => {
+                _ = self.account_request_send.send(message);
             },
             MessageToBackend::RequestSkinLibrary => {
                 SkinManager::load_skin_library(&self);
@@ -2631,8 +2555,7 @@ impl BackendState {
                 }
             },
             MessageToBackend::Login { account, modal_action } => {
-                self.login_flow(&modal_action, Some(account)).await;
-                modal_action.set_finished();
+                self.spawn_login(Some(account), modal_action);
             },
             MessageToBackend::Quit => {
                 self.should_quit.store(true, Ordering::Relaxed);
@@ -2657,7 +2580,162 @@ impl BackendState {
         }
     }
 
-    async fn start_instance(
+    /// Handles requests that may have to wait for a login. These are handled one at a time, so
+    /// that e.g. getting the skin after setting it always returns the new skin
+    pub async fn handle_account_request(&self, message: MessageToBackend) {
+        match message {
+            MessageToBackend::GetAccountSkin { account, result } => {
+                let Some(account) = self.get_minecraft_profile(account).await else {
+                    _ = result.send(AccountSkinResult::NeedsLogin);
+                    return;
+                };
+
+                if let Some(skin) = account.active_skin() {
+                    SkinManager::frontend_request(self, skin.url.clone(), skin.variant, result);
+                } else {
+                    _ = result.send(AccountSkinResult::Success {
+                        skin: None,
+                        variant: SkinVariant::Classic,
+                    });
+                }
+            },
+            MessageToBackend::SetAccountSkin { account, skin, variant } => {
+                let Some((_, access_token)) = self.noninteractive_login_flow(account).await else {
+                    self.send.send_error("Unable to get access token");
+                    return;
+                };
+
+                let variant_str = match variant {
+                    SkinVariant::Slim => "slim",
+                    _ => "classic",
+                };
+
+                let form = reqwest::multipart::Form::new().text("variant", variant_str).part(
+                    "file",
+                    reqwest::multipart::Part::bytes(skin.to_vec())
+                        .file_name("file.png")
+                        .mime_str("image/png")
+                        .unwrap(),
+                );
+
+                let response = self
+                    .http_client_provider
+                    .client()
+                    .post("https://api.minecraftservices.com/minecraft/profile/skins")
+                    .multipart(form)
+                    .bearer_auth(access_token.secret())
+                    .send()
+                    .await;
+
+                let response = match response {
+                    Ok(response) => response,
+                    Err(err) => {
+                        log::error!("Error while making skin change request: {:?}", err);
+                        self.send.send_error("Error while making skin change request");
+                        return;
+                    },
+                };
+
+                let status = response.status();
+                if status != reqwest::StatusCode::OK {
+                    #[derive(Deserialize)]
+                    struct MojangApiResponse {
+                        #[serde(rename = "errorMessage")]
+                        error_message: String,
+                    }
+                    if let Ok(response) = response.json::<MojangApiResponse>().await {
+                        log::error!("Skin change failed: {}", &response.error_message);
+                        self.send.send_error(format!("Skin change failed: {}", &response.error_message));
+                    } else {
+                        log::error!("Skin change failed with non-200 status code: {}", status);
+                        self.send.send_error(format!("Skin change failed with non-200 status code: {}", status));
+                    }
+                    return;
+                } else if let Ok(profile) = response.json().await {
+                    self.cached_minecraft_profiles
+                        .write()
+                        .insert(account, CachedMinecraftProfile::new(profile));
+                }
+            },
+            MessageToBackend::GetAccountCapes { account, result } => {
+                let Some(account) = self.get_minecraft_profile(account).await else {
+                    _ = result.send(AccountCapesResult::NeedsLogin);
+                    return;
+                };
+
+                _ = result.send(AccountCapesResult::Success { capes: account.capes });
+            },
+            MessageToBackend::SetAccountCape { account, cape } => {
+                let Some((_, access_token)) = self.noninteractive_login_flow(account).await else {
+                    self.send.send_error("Unable to get access token");
+                    return;
+                };
+
+                let request = if let Some(cape) = cape {
+                    #[derive(Serialize)]
+                    struct PutActiveCape {
+                        #[serde(rename = "capeId")]
+                        cape_id: Uuid,
+                    }
+
+                    self.http_client_provider
+                        .client()
+                        .put("https://api.minecraftservices.com/minecraft/profile/capes/active")
+                        .json(&PutActiveCape { cape_id: cape })
+                } else {
+                    self.http_client_provider
+                        .client()
+                        .delete("https://api.minecraftservices.com/minecraft/profile/capes/active")
+                };
+
+                let response = request.bearer_auth(access_token.secret()).send().await;
+
+                let response = match response {
+                    Ok(response) => response,
+                    Err(err) => {
+                        log::error!("Error while making cape change request: {:?}", err);
+                        self.send.send_error("Error while making cape change request");
+                        return;
+                    },
+                };
+
+                let status = response.status();
+                if status != reqwest::StatusCode::OK {
+                    #[derive(Deserialize)]
+                    struct MojangApiResponse {
+                        #[serde(rename = "errorMessage")]
+                        error_message: String,
+                    }
+                    if let Ok(response) = response.json::<MojangApiResponse>().await {
+                        log::error!("Cape change failed: {}", &response.error_message);
+                        self.send.send_error(format!("Cape change failed: {}", &response.error_message));
+                    } else {
+                        log::error!("Cape change failed with non-200 status code: {}", status);
+                        self.send.send_error(format!("Cape change failed with non-200 status code: {}", status));
+                    }
+                    return;
+                } else if let Ok(profile) = response.json().await {
+                    self.cached_minecraft_profiles
+                        .write()
+                        .insert(account, CachedMinecraftProfile::new(profile));
+                }
+            },
+            _ => log::error!("Message is not an account request"),
+        }
+    }
+
+    fn spawn_login(self: &Arc<Self>, account: Option<Uuid>, modal_action: ModalAction) {
+        let backend = self.clone();
+        tokio::task::spawn(async move {
+            match backend.login_flow(&modal_action, account).await {
+                Ok(_) => modal_action.set_finished(),
+                Err(error) => error.finish_modal(&modal_action),
+            }
+        });
+    }
+
+    /// Starts logging in without blocking the main loop, which then calls `continue_launch`
+    fn start_instance(
         self: &Arc<Self>,
         id: InstanceID,
         quick_play: Option<QuickPlayLaunch>,
@@ -2666,50 +2744,76 @@ impl BackendState {
     ) {
         let keepalive = KeepAlive::new();
 
-        let (dot_minecraft, mut configuration) =
-            if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
-                if let Some(launch_keepalive) = &instance.launch_keepalive
-                    && launch_keepalive.is_alive()
-                {
-                    modal_action.set_finished_with_error("Can't launch instance, already launching".into());
-                    return;
-                }
-
-                instance.launch_keepalive = Some(keepalive.create_handle());
-
-                self.send.send(MessageToFrontend::MoveInstanceToTop { id });
-                self.send.send(instance.create_modify_message());
-
-                (instance.dot_minecraft_path.clone(), instance.configuration.get().clone())
-            } else {
-                self.send.send_error("Can't launch instance, unknown id");
-                modal_action.set_finished_with_error("Can't launch instance, unknown id".into());
+        let preferred_account = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
+            if let Some(launch_keepalive) = &instance.launch_keepalive
+                && launch_keepalive.is_alive()
+            {
+                modal_action.set_finished_with_error("Can't launch instance, already launching".into());
                 return;
-            };
-
-        crate::launch::apply_global_launch_defaults(&mut configuration, self.config.lock().get());
-
-        scopeguard::defer! {
-            modal_action.set_finished();
-            drop(keepalive);
-            if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
-                if let Some(launch_keepalive) = &instance.launch_keepalive && !launch_keepalive.is_alive() {
-                    instance.launch_keepalive = None;
-                }
-                self.restore_mods_folder_if_stopped(instance);
-                self.send.send(instance.create_modify_message());
             }
-        }
 
-        let Some(login_info) = self.get_login_info(&modal_action, configuration.preferred_account).await else {
-            modal_action.set_finished_with_error("Unable to log in to Minecraft account".into());
+            instance.launch_keepalive = Some(keepalive.create_handle());
+
+            self.send.send(MessageToFrontend::MoveInstanceToTop { id });
+            self.send.send(instance.create_modify_message());
+
+            instance.configuration.get().preferred_account
+        } else {
+            self.send.send_error("Can't launch instance, unknown id");
+            modal_action.set_finished_with_error("Can't launch instance, unknown id".into());
             return;
         };
+
+        let guard = LaunchGuard {
+            backend: self.clone(),
+            id,
+            modal_action,
+            keepalive: Some(keepalive),
+        };
+
+        tokio::task::spawn(async move {
+            let backend = guard.backend.clone();
+            match backend.get_login_info(&guard.modal_action, preferred_account).await {
+                Ok(login_info) => {
+                    _ = backend.pending_launch_send.send(PendingLaunch {
+                        guard,
+                        quick_play,
+                        live_game_output,
+                        login_info,
+                    });
+                },
+                Err(error) => error.finish_modal(&guard.modal_action),
+            }
+        });
+    }
+
+    pub async fn continue_launch(self: &Arc<Self>, pending_launch: PendingLaunch) {
+        let PendingLaunch {
+            guard,
+            quick_play,
+            live_game_output,
+            login_info,
+        } = pending_launch;
+        let id = guard.id;
+        let modal_action = guard.modal_action.clone();
 
         if modal_action.get_finished_at().is_some() || modal_action.has_requested_cancel() {
             return;
         }
         modal_action.clear_trackers();
+
+        // The instance may have been changed or removed while logging in
+        let instance_info = self
+            .instance_state
+            .write()
+            .instances
+            .get_mut(id)
+            .map(|instance| (instance.dot_minecraft_path.clone(), instance.configuration.get().clone()));
+        let Some((dot_minecraft, mut configuration)) = instance_info else {
+            modal_action.set_finished_with_error("Can't launch instance, unknown id".into());
+            return;
+        };
+        crate::launch::apply_global_launch_defaults(&mut configuration, self.config.lock().get());
 
         tokio::select! {
             _ = self.prelaunch(id, &modal_action) => {},
@@ -2883,7 +2987,7 @@ impl BackendState {
             }
         }
 
-        let secret_storage = self.get_secret_storage(None).await?;
+        let secret_storage = self.get_secret_storage().await.ok()?;
         let credentials = secret_storage.read_credentials(account).await.ok().flatten().unwrap_or_default();
 
         Some(self.noninteractive_login_flow_inner(account, credentials).await?.0)
@@ -2895,7 +2999,7 @@ impl BackendState {
     ) -> Option<(MinecraftProfileResponse, MinecraftAccessToken)> {
         let _permit = self.login_semaphore.acquire().await;
 
-        let secret_storage = self.get_secret_storage(None).await?;
+        let secret_storage = self.get_secret_storage().await.ok()?;
         let credentials = secret_storage.read_credentials(account).await.ok().flatten().unwrap_or_default();
 
         if let Some(access_token) = credentials.access_token()
@@ -2920,56 +3024,52 @@ impl BackendState {
             return None;
         }
 
-        let secret_storage = self.get_secret_storage(None).await?;
+        let secret_storage = self.get_secret_storage().await.ok()?;
 
         let (profile, access_token) = match login_result {
             Ok(login_result) => login_result,
             Err(ref err) => {
                 log::error!("Error logging in: {err}");
-                let _ = secret_storage.delete_credentials(account).await;
+                if err.is_credentials_rejected() {
+                    let _ = secret_storage.delete_credentials(account).await;
+                }
                 return None;
             },
         };
 
-        self.cached_minecraft_profiles
-            .write()
-            .insert(profile.id, CachedMinecraftProfile::new(profile.clone()));
-
-        if profile.id != account {
-            let _ = secret_storage.delete_credentials(account).await;
-        }
-
-        self.update_account_info_with_profile(&profile, false);
-
-        if let Err(error) = secret_storage.write_credentials(profile.id, &credentials).await {
+        if let Err(error) = self.save_login(secret_storage, Some(account), &profile, &credentials, false).await {
             log::warn!("Unable to write credentials to keychain: {error}");
         }
 
         Some((profile, access_token))
     }
 
-    pub async fn get_secret_storage(&self, modal_action: Option<&ModalAction>) -> Option<&PlatformSecretStorage> {
-        match self.secret_storage.get_or_init(PlatformSecretStorage::new).await {
-            Ok(secret_storage) => Some(secret_storage),
-            Err(error) => {
-                log::error!("Error initializing secret storage: {error}");
-                if let Some(modal_action) = modal_action {
-                    modal_action.set_finished_with_error(format!("Error initializing secret storage: {error}").into());
-                }
-                return None;
-            },
+    pub async fn get_secret_storage(&self) -> Result<&PlatformSecretStorage, &SecretStorageError> {
+        let secret_storage = self.secret_storage.get_or_init(PlatformSecretStorage::new).await.as_ref();
+        if let Err(error) = secret_storage {
+            log::error!("Error initializing secret storage: {error}");
         }
+        secret_storage
     }
 
     pub async fn login_flow(
         &self,
         modal_action: &ModalAction,
         selected_account: Option<Uuid>,
-    ) -> Option<(MinecraftProfileResponse, MinecraftAccessToken)> {
-        let _permit = self.login_semaphore.acquire().await;
+    ) -> Result<(MinecraftProfileResponse, MinecraftAccessToken), LoginFlowError> {
+        let storage_error = |error: &SecretStorageError| {
+            LoginFlowError::Failed(format!("Error initializing secret storage: {error}").into())
+        };
+
+        // Another login might be waiting for the user, so allow cancelling while waiting for it
+        let _permit = tokio::select! {
+            biased;
+            _ = modal_action.request_cancel.cancelled() => return Err(LoginFlowError::Cancelled),
+            permit = self.login_semaphore.acquire() => permit,
+        };
 
         let mut credentials = if let Some(selected_account) = selected_account {
-            let secret_storage = self.get_secret_storage(Some(modal_action)).await?;
+            let secret_storage = self.get_secret_storage().await.map_err(storage_error)?;
 
             match secret_storage.read_credentials(selected_account).await {
                 Ok(credentials) => credentials.unwrap_or_default(),
@@ -2990,7 +3090,7 @@ impl BackendState {
         {
             let now = Instant::now();
             if now >= cached_profile.not_before && now < cached_profile.not_after {
-                return Some((cached_profile.profile.clone(), access_token));
+                return Ok((cached_profile.profile.clone(), access_token));
             }
         }
 
@@ -2998,12 +3098,11 @@ impl BackendState {
 
         let login_result = self.login(&mut credentials, Some(&login_tracker), Some(&modal_action)).await;
 
-        if matches!(login_result, Err(LoginError::CancelledByUser)) {
-            modal_action.set_finished();
-            return None;
+        if login_result.is_err() && modal_action.has_requested_cancel() {
+            return Err(LoginFlowError::Cancelled);
         }
 
-        let secret_storage = self.get_secret_storage(Some(modal_action)).await?;
+        let secret_storage = self.get_secret_storage().await.map_err(storage_error)?;
 
         let (profile, access_token) = match login_result {
             Ok(login_result) => {
@@ -3013,48 +3112,86 @@ impl BackendState {
             Err(ref err) => {
                 log::error!("Error logging in: {err}");
 
-                if let Some(selected_account) = selected_account {
+                if let Some(selected_account) = selected_account
+                    && err.is_credentials_rejected()
+                {
                     let _ = secret_storage.delete_credentials(selected_account).await;
                 }
 
                 login_tracker.set_finished(ProgressTrackerFinishType::Error);
-                modal_action.set_finished_with_error(format!("Error logging in: {}", &err).into());
-                return None;
+                return Err(LoginFlowError::Failed(format!("Error logging in: {err}").into()));
             },
         };
 
-        self.cached_minecraft_profiles
-            .write()
-            .insert(profile.id, CachedMinecraftProfile::new(profile.clone()));
-
-        if let Some(selected_account) = selected_account
-            && profile.id != selected_account
-        {
-            let _ = secret_storage.delete_credentials(selected_account).await;
-        }
-
-        self.update_account_info_with_profile(&profile, true);
-
-        if let Err(error) = secret_storage.write_credentials(profile.id, &credentials).await {
+        if let Err(error) = self.save_login(secret_storage, selected_account, &profile, &credentials, true).await {
             log::warn!("Unable to write credentials to keychain: {error}");
             self.send.send_warning(
                 "Unable to write credentials to keychain. You might need to fully log in again next time",
             );
         }
 
-        Some((profile, access_token))
+        Ok((profile, access_token))
     }
 
-    pub fn update_account_info_with_profile(&self, profile: &MinecraftProfileResponse, select: bool) {
+    /// Saves the result of a successful login. `requested_account` is the existing account that was
+    /// logged into, or `None` when adding a new account.
+    ///
+    /// Accounts can be deleted while logging in, in which case nothing must be left behind. Deleting
+    /// removes the account and then its credentials, so checking that the account still exists after
+    /// writing the credentials ensures that either side deletes them.
+    async fn save_login(
+        &self,
+        secret_storage: &PlatformSecretStorage,
+        requested_account: Option<Uuid>,
+        profile: &MinecraftProfileResponse,
+        credentials: &AccountCredentials,
+        select: bool,
+    ) -> Result<(), SecretStorageError> {
+        if let Some(requested_account) = requested_account
+            && profile.id != requested_account
+        {
+            let _ = secret_storage.delete_credentials(requested_account).await;
+        }
+
+        if !self.update_account_info_with_profile(profile, requested_account, select) {
+            log::info!("Account was deleted while logging in, not saving login");
+            return Ok(());
+        }
+
+        self.cached_minecraft_profiles
+            .write()
+            .insert(profile.id, CachedMinecraftProfile::new(profile.clone()));
+
+        let result = secret_storage.write_credentials(profile.id, credentials).await;
+
+        let still_exists = self.account_info.write().get().accounts.contains_key(&profile.id);
+        if !still_exists {
+            self.cached_minecraft_profiles.write().remove(&profile.id);
+            return secret_storage.delete_credentials(profile.id).await;
+        }
+
+        result
+    }
+
+    /// Returns false without changing anything if `requested_account` no longer exists
+    fn update_account_info_with_profile(
+        &self,
+        profile: &MinecraftProfileResponse,
+        requested_account: Option<Uuid>,
+        select: bool,
+    ) -> bool {
         let mut account_info = self.account_info.write();
 
         let info = account_info.get();
+        if requested_account.is_some_and(|uuid| !info.accounts.contains_key(&uuid)) {
+            return false;
+        }
         if info.accounts.contains_key(&profile.id) && (!select || info.selected_account == Some(profile.id)) {
             drop(account_info);
             if let Some(skin) = profile.active_skin().cloned() {
                 SkinManager::update_account(self, profile.id, skin.url);
             }
-            return;
+            return true;
         }
 
         account_info.modify(|info| {
@@ -3072,6 +3209,8 @@ impl BackendState {
         if let Some(skin) = profile.active_skin().cloned() {
             SkinManager::update_account(self, profile.id, skin.url);
         }
+
+        true
     }
 
     pub async fn download_all_metadata(&self) {
