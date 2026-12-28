@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     io::{BufRead, Read},
+    path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
@@ -16,6 +17,7 @@ use bridge::{
     },
     meta::MetadataResult,
     modal_action::{ModalAction, ModalActionVisitUrl, ProgressTrackerFinishType},
+    safe_path::SafePath,
     serial::AtomicOptionSerial,
 };
 use futures::TryFutureExt;
@@ -33,6 +35,7 @@ use schema::{
     version::{LaunchArgument, LaunchArgumentValue},
 };
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use strum::IntoEnumIterator;
 use tokio::{
     io::AsyncBufReadExt,
@@ -63,10 +66,172 @@ use crate::{
         manager::MetaLoadError,
     },
     mod_metadata::{ContentUpdateAction, ContentUpdateKey},
+    pakku::{PakkuError, PakkuPack},
     skin_manager::SkinManager,
 };
 
 impl BackendState {
+    /// Reads a .mrpack file or a Pakku modpack (folder or zip), so that it can be installed into a new instance
+    async fn prepare_instance_from_file(
+        self: &Arc<Self>,
+        file: PathBuf,
+        modal_action: &ModalAction,
+    ) -> Result<ContentInstall, Arc<str>> {
+        let is_folder = file.is_dir();
+
+        if !is_folder {
+            let summary = tokio::task::spawn_blocking({
+                let this = self.clone();
+                let file = file.clone();
+                move || this.mod_metadata_manager.get_path(&file)
+            })
+            .await
+            .unwrap();
+
+            if let ContentType::ModrinthModpack { dependencies, .. } = &summary.extra {
+                let Some(name) = summary.name.clone() else {
+                    return Err("Unable to determine name from modpack".into());
+                };
+
+                let mut minecraft_version = None;
+                let mut loader = Loader::Vanilla;
+                let mut loader_version = None;
+                for (key, value) in dependencies {
+                    let dependency_loader = match &**key {
+                        "forge" => Loader::Forge,
+                        "neoforge" => Loader::NeoForge,
+                        "fabric-loader" => Loader::Fabric,
+                        "minecraft" => {
+                            minecraft_version = Some(value.clone());
+                            continue;
+                        },
+                        _ => continue,
+                    };
+                    loader = dependency_loader;
+                    loader_version = Some(value.clone());
+                }
+
+                let Some(minecraft_version) = minecraft_version else {
+                    return Err("Unable to determine minecraft version from modpack".into());
+                };
+
+                let path = ContentInstallPath::automatic();
+                return Ok(self
+                    .modpack_content_install(name, minecraft_version, loader, loader_version, path, file)
+                    .await);
+            }
+
+            if !file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {
+                return Err("Not a .mrpack file".into());
+            }
+        }
+
+        let tracker = modal_action.push_tracker("Reading modpack".into());
+        tracker.set_total(1);
+        let pack = tokio::task::spawn_blocking(move || PakkuPack::read(&file)).await.unwrap();
+        tracker.set_count(1);
+        tracker.set_finished(ProgressTrackerFinishType::from_err(pack.is_err()));
+
+        let to_message = |error: PakkuError| -> Arc<str> { error.to_string().into() };
+        let mut pack = pack.map_err(to_message)?;
+
+        self.download_unhashed_pakku_files(&mut pack, modal_action).await.map_err(to_message)?;
+        if modal_action.has_requested_cancel() {
+            return Err(to_message(PakkuError::Cancelled));
+        }
+
+        let name = pack.name.clone();
+        let minecraft_version = pack.minecraft_version.clone();
+        let loader = pack.loader;
+        let loader_version = pack.loader_version.clone();
+
+        let filename = format!("{}.zip", sanitize_filename::sanitize(&*name));
+        let path = ContentInstallPath::InContentFolder {
+            folder: Some(ContentFolder::Mods),
+            path: Some(SafePath::new(&filename).ok_or("Unable to determine filename for modpack")?),
+        };
+
+        let content_library_dir = self.directories.content_library_dir.clone();
+        let library_path = tokio::task::spawn_blocking(move || {
+            let bytes = pack.write()?;
+            let hash = Sha1::digest(&bytes).into();
+            let library_path = crate::fs::create_content_library_path(&content_library_dir, hash, Some("zip"));
+            crate::fs::write_safe(&library_path, &bytes)?;
+            Ok(library_path)
+        })
+        .await
+        .unwrap()
+        .map_err(to_message)?;
+
+        Ok(self
+            .modpack_content_install(name, minecraft_version, loader, loader_version, path, library_path)
+            .await)
+    }
+
+    async fn modpack_content_install(
+        &self,
+        name: Arc<str>,
+        minecraft_version: Arc<str>,
+        loader: Loader,
+        loader_version: Option<Arc<str>>,
+        path: ContentInstallPath,
+        file: PathBuf,
+    ) -> ContentInstall {
+        let loader_version = match loader_version {
+            Some(version) => self.resolve_modpack_loader_version(&minecraft_version, loader, &version).await,
+            None => None,
+        };
+
+        ContentInstall {
+            target: InstallTarget::NewInstance {
+                name: Some(name),
+                loader_version,
+            },
+            loader,
+            minecraft_version: minecraft_version.into(),
+            files: Arc::from([ContentInstallFile {
+                replace_old: None,
+                path,
+                download: ContentDownload::File { path: file },
+                content_source: ContentSource::Manual,
+                reason: ContentInstallReason::Standalone,
+            }]),
+        }
+    }
+
+    /// Modpacks use the plain version of Forge, but Pandora uses the version from Forge's maven.
+    /// This is `<minecraft>-<forge>`, with an additional suffix for some old versions.
+    async fn resolve_modpack_loader_version(
+        &self,
+        minecraft_version: &str,
+        loader: Loader,
+        loader_version: &str,
+    ) -> Option<Ustr> {
+        if loader != Loader::Forge {
+            return Some(loader_version.into());
+        }
+
+        let expected = if loader_version.starts_with(&format!("{minecraft_version}-")) {
+            loader_version.to_string()
+        } else {
+            format!("{minecraft_version}-{loader_version}")
+        };
+
+        let manifest = match self.meta.fetch(ForgeInstallerMavenMetadataItem).await {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                log::warn!("Unable to check if Forge version {expected} exists: {err}");
+                return Some(expected.as_str().into());
+            },
+        };
+
+        let version = schema::forge::find_forge_maven_version(&manifest, &expected);
+        if version.is_none() {
+            log::warn!("Forge version {expected} doesn't exist, using the latest version instead");
+        }
+        version
+    }
+
     pub async fn handle_message(self: &Arc<Self>, message: MessageToBackend) {
         match message {
             MessageToBackend::RequestMetadata { request, force_reload } => {
@@ -184,7 +349,7 @@ impl BackendState {
                 loader,
                 icon,
             } => {
-                self.create_instance(&name, &version, loader, icon);
+                self.create_instance(&name, &version, loader, None, icon);
             },
             MessageToBackend::DeleteInstance { id } => {
                 if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
@@ -616,55 +781,17 @@ impl BackendState {
                 });
             },
             MessageToBackend::CreateInstanceFromFile { file, modal_action } => {
-                let summary = self.mod_metadata_manager.get_path(&file);
-
-                // right now only .mrpack importing is used
-                let ContentType::ModrinthModpack { dependencies, .. } = &summary.extra else {
-                    modal_action.set_finished_with_error("Not a .mrpack file".into());
-                    return;
-                };
-
-                let Some(name) = summary.name.clone() else {
-                    modal_action.set_finished_with_error("Unable to determine name from modpack".into());
-                    return;
-                };
-
-                let mut minecraft_version = None;
-                let mut loader = Loader::Vanilla;
-                for (key, value) in dependencies {
-                    match &**key {
-                        "forge" => loader = Loader::Forge,
-                        "neoforge" => loader = Loader::NeoForge,
-                        "fabric-loader" => loader = Loader::Fabric,
-                        "minecraft" => minecraft_version = Some(value.clone()),
-                        _ => {},
-                    }
-                }
-
-                let Some(minecraft_version) = minecraft_version else {
-                    modal_action.set_finished_with_error("Unable to determine minecraft version from modpack".into());
-                    return;
-                };
-
-                let content_install = ContentInstall {
-                    target: InstallTarget::NewInstance { name: Some(name) },
-                    loader,
-                    minecraft_version: minecraft_version.into(),
-                    files: Arc::from([ContentInstallFile {
-                        replace_old: None,
-                        path: ContentInstallPath::automatic(),
-                        download: ContentDownload::File { path: file },
-                        content_source: ContentSource::Manual,
-                        reason: ContentInstallReason::Standalone,
-                    }]),
-                };
-
                 let this = self.clone();
 
                 tokio::spawn(async move {
-                    this.install_content(content_install, modal_action.clone()).await;
-                    modal_action.set_finished();
-                    this.send.send(MessageToFrontend::Refresh);
+                    match this.prepare_instance_from_file(file, &modal_action).await {
+                        Ok(content_install) => {
+                            this.install_content(content_install, modal_action.clone()).await;
+                            modal_action.set_finished();
+                            this.send.send(MessageToFrontend::Refresh);
+                        },
+                        Err(error) => modal_action.set_finished_with_error(error),
+                    }
                 });
             },
             MessageToBackend::DeleteContent {
@@ -2497,7 +2624,7 @@ impl BackendState {
                 let tracker = modal_action.push_tracker("Creating instance".into());
                 tracker.add_total(2);
 
-                let path = self.create_instance(name, minecraft_version.as_str(), loader, None)?;
+                let path = self.create_instance(name, minecraft_version.as_str(), loader, None, None)?;
 
                 tracker.add_count(1);
 

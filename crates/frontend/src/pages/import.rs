@@ -96,6 +96,39 @@ impl ImportPage {
             path,
         });
     }
+
+    fn import_modpack(&mut self, folder: bool, prompt: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: false,
+            prompt: Some(prompt),
+        });
+        let page_entity = cx.entity();
+        self._open_file_task = window.spawn(cx, async move |cx| {
+            let Ok(Ok(Some(result))) = receiver.await else {
+                return;
+            };
+            let Some(path) = result.first() else {
+                return;
+            };
+            _ = page_entity.update_in(cx, |page, window, cx| {
+                let modal_action = ModalAction::default();
+
+                page.backend_handle.send(MessageToBackend::CreateInstanceFromFile {
+                    file: path.clone(),
+                    modal_action: modal_action.clone(),
+                });
+
+                crate::modals::generic::show_notification(
+                    window,
+                    cx,
+                    t::instance::content::install::error().into(),
+                    modal_action,
+                );
+            });
+        });
+    }
 }
 
 impl Page for ImportPage {
@@ -136,38 +169,22 @@ impl Render for ImportPage {
                 })
                 .child(Button::new("mrpack").label(t::import::from::modrinth()).w_full().on_click(cx.listener(
                     |page, _, window, cx| {
-                        let receiver = cx.prompt_for_paths(PathPromptOptions {
-                            files: true,
-                            directories: false,
-                            multiple: false,
-                            prompt: Some(t::import::from::modrinth::select().into()),
-                        });
-                        let page_entity = cx.entity();
-                        page._open_file_task = window.spawn(cx, async move |cx| {
-                            let Ok(Ok(Some(result))) = receiver.await else {
-                                return;
-                            };
-                            let Some(path) = result.first() else {
-                                return;
-                            };
-                            _ = page_entity.update_in(cx, |page, window, cx| {
-                                let modal_action = ModalAction::default();
-
-                                page.backend_handle.send(MessageToBackend::CreateInstanceFromFile {
-                                    file: path.clone(),
-                                    modal_action: modal_action.clone(),
-                                });
-
-                                crate::modals::generic::show_notification(
-                                    window,
-                                    cx,
-                                    t::instance::content::install::error().into(),
-                                    modal_action,
-                                );
-                            });
-                        })
+                        page.import_modpack(false, t::import::from::modrinth::select().into(), window, cx);
                     },
-                ))),
+                )))
+                .child(
+                    Button::new("pakku-zip")
+                        .label(t::import::from::pakku_zip())
+                        .w_full()
+                        .on_click(cx.listener(|page, _, window, cx| {
+                            page.import_modpack(false, t::import::from::pakku_zip::select().into(), window, cx);
+                        })),
+                )
+                .child(Button::new("pakku-folder").label(t::import::from::pakku_folder()).w_full().on_click(
+                    cx.listener(|page, _, window, cx| {
+                        page.import_modpack(true, t::import::from::pakku_folder::select().into(), window, cx);
+                    }),
+                )),
         );
 
         if let Some(import_from) = self.import_from {

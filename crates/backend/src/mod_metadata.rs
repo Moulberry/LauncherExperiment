@@ -30,6 +30,7 @@ use schema::{
     loader::Loader,
     modrinth::{ModrinthFile, ModrinthSideRequirement},
     mrpack::ModrinthIndexJson,
+    pakku::{PakkuIndexJson, PakkuIndexSource},
     resourcepack::PackMcmeta,
     unique_bytes::UniqueBytes,
 };
@@ -78,6 +79,7 @@ enum ZipMetadataFile {
     PackMcmeta,
     ModrinthIndexJson,
     ManifestJson, // CurseForge modpack
+    PakkuIndexJson,
 }
 
 impl ZipMetadataFile {
@@ -107,6 +109,7 @@ impl ZipMetadataFile {
             ZipMetadataFile::PackMcmeta => Some(OsStr::new("zip")),
             ZipMetadataFile::ModrinthIndexJson => Some(OsStr::new("mrpack")),
             ZipMetadataFile::ManifestJson => Some(OsStr::new("zip")),
+            ZipMetadataFile::PakkuIndexJson => Some(OsStr::new("zip")),
         }
     }
 
@@ -121,13 +124,16 @@ impl ZipMetadataFile {
             "pack.mcmeta" => Some(ZipMetadataFile::PackMcmeta),
             "modrinth.index.json" => Some(ZipMetadataFile::ModrinthIndexJson),
             "manifest.json" => Some(ZipMetadataFile::ManifestJson),
+            PakkuIndexJson::FILE_NAME => Some(ZipMetadataFile::PakkuIndexJson),
             _ => None,
         }
     }
 
     pub fn contains_children(self) -> bool {
         match self {
-            ZipMetadataFile::ModrinthIndexJson | ZipMetadataFile::ManifestJson => true,
+            ZipMetadataFile::ModrinthIndexJson | ZipMetadataFile::ManifestJson | ZipMetadataFile::PakkuIndexJson => {
+                true
+            },
             _ => false,
         }
     }
@@ -412,6 +418,7 @@ impl ModMetadataManager {
                 ZipMetadataFile::PackMcmeta => self.load_from_pack_mcmeta(hash, filesize, &archive, file),
                 ZipMetadataFile::ModrinthIndexJson => self.load_modrinth_modpack(hash, filesize, &archive, file),
                 ZipMetadataFile::ManifestJson => self.load_curseforge_modpack(hash, filesize, &archive, file),
+                ZipMetadataFile::PakkuIndexJson => self.load_pakku_modpack(hash, filesize, &archive, file),
             };
 
             if let Some(summary) = summary {
@@ -949,6 +956,129 @@ impl ModMetadataManager {
                 unknown_files: unknown_files.into(),
                 files: modpack_files.into(),
                 minecraft: manifest_json.minecraft,
+            },
+        }))
+    }
+
+    /// Loads a modpack written by [`crate::pakku::PakkuPack::write`]
+    fn load_pakku_modpack<R: rc_zip_sync::HasCursor>(
+        self: &Arc<Self>,
+        hash: [u8; 20],
+        filesize: Option<u64>,
+        archive: &rc_zip_sync::ArchiveHandle<R>,
+        file: EntryHandle<'_, R>,
+    ) -> Option<Arc<ContentSummary>> {
+        let index: PakkuIndexJson = serde_json::from_slice(&file.bytes().ok()?)
+            .inspect_err(|e| {
+                log::error!("Error parsing {}: {e}", PakkuIndexJson::FILE_NAME);
+            })
+            .ok()?;
+
+        let strip_disabled = |path: SafePath| match path.with_stripped_extension("disabled") {
+            Some(stripped) => (stripped, true),
+            None => (path, false),
+        };
+
+        let mut modpack_files = Vec::new();
+
+        for entry in archive.entries() {
+            if entry.kind() != rc_zip_sync::rc_zip::EntryKind::File {
+                continue;
+            }
+            let Some(path) = SafePath::new(&entry.name).and_then(|path| path.with_striped_prefix("overrides")) else {
+                continue;
+            };
+            let Ok(bytes) = entry.bytes() else {
+                continue;
+            };
+
+            let (path, default_disabled) = strip_disabled(path);
+            let (hash, summary) = self.load_child_content_summary_from_bytes(&bytes, path.extension().map(OsStr::new));
+
+            modpack_files.push(ModpackFile {
+                source: ModpackFileSource::Builtin { bytes: bytes.into() },
+                path: ModpackFilePath::Path(path),
+                hash,
+                default_disabled,
+                summary: Some(summary),
+                disabled_third_party_downloads: false,
+            });
+        }
+
+        let files = index.files.par_iter().flat_map(|file| {
+            let Some(path) = SafePath::new(&file.path) else {
+                log::warn!("Skipping file because of invalid path: {}", file.path);
+                return None;
+            };
+            let mut file_hash = [0u8; 20];
+            if hex::decode_to_slice(&*file.sha1, &mut file_hash).is_err() {
+                log::warn!("Skipping file {} because of invalid sha1 hash: {}", file.path, file.sha1);
+                return None;
+            }
+
+            let (path, default_disabled) = strip_disabled(path);
+
+            let cached = self.by_hash.read().get(&file_hash).cloned();
+            let summary = cached.or_else(|| {
+                let content_path =
+                    crate::fs::create_content_library_path(&self.content_library_dir, file_hash, path.extension());
+                let mut content = std::fs::File::open(&content_path).ok()?;
+                let filesize = content.metadata().ok().as_ref().map(std::fs::Metadata::len);
+                let summary = self.load_mod_summary(file_hash, filesize, &mut content, content_path.extension(), false);
+                self.put(file_hash, summary.clone());
+                Some(summary)
+            });
+            if summary.is_none() {
+                self.parents_by_missing_child.write().entry(file_hash).or_default().insert(hash);
+            }
+
+            let (source, disabled_third_party_downloads) = match &file.source {
+                PakkuIndexSource::Url(url) => (
+                    ModpackFileSource::DownloadUrl {
+                        url: url.clone(),
+                        size: file.size,
+                    },
+                    false,
+                ),
+                PakkuIndexSource::CurseforgeFile(file_id) => {
+                    let disabled = self
+                        .cached_curseforge_info
+                        .read()
+                        .get(file_id)
+                        .map(|info| info.disabled_third_party_downloads);
+                    if disabled.is_none() {
+                        self.parents_by_missing_curseforge_id.write().entry(*file_id).or_default().insert(hash);
+                    }
+                    (ModpackFileSource::DownloadCurseforge { file_id: *file_id }, disabled.unwrap_or(false))
+                },
+            };
+
+            Some(ModpackFile {
+                source,
+                path: ModpackFilePath::Path(path),
+                hash: file_hash,
+                summary,
+                default_disabled,
+                disabled_third_party_downloads,
+            })
+        });
+        modpack_files.par_extend(files);
+
+        Some(Arc::new(ContentSummary {
+            id: None,
+            hash,
+            filesize,
+            name: Some(index.name),
+            authors: index.author.map(|author| format!("By {author}").into()).unwrap_or_default(),
+            version_str: if index.version.trim().is_empty() {
+                "".into()
+            } else {
+                create_version_string(&index.version)
+            },
+            rich_description: None,
+            png_icon: archive.by_name("icon.png").and_then(load_icon),
+            extra: ContentType::PakkuModpack {
+                files: modpack_files.into(),
             },
         }))
     }

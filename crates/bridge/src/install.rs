@@ -17,6 +17,7 @@ pub enum InstallTarget {
     Library,
     NewInstance {
         name: Option<Arc<str>>,
+        loader_version: Option<Ustr>,
     },
 }
 

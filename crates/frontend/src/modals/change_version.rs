@@ -307,9 +307,9 @@ pub fn open(
     let version_label: SharedString = match &summary.content_summary.extra {
         ContentType::ResourcePack => t::instance::content::version::resourcepack(),
         ContentType::ShaderPack => t::instance::content::version::shader(),
-        ContentType::ModrinthModpack { .. } | ContentType::CurseforgeModpack { .. } => {
-            t::instance::content::version::modpack()
-        },
+        ContentType::ModrinthModpack { .. }
+        | ContentType::CurseforgeModpack { .. }
+        | ContentType::PakkuModpack { .. } => t::instance::content::version::modpack(),
         _ => t::instance::content::version::mod_(),
     }
     .into();

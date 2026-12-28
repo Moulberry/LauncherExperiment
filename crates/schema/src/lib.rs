@@ -20,6 +20,7 @@ pub mod minecraft_profile;
 pub mod modification;
 pub mod modrinth;
 pub mod mrpack;
+pub mod pakku;
 pub mod pandora_update;
 pub mod quickplay;
 pub mod resourcepack;
