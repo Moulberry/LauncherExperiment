@@ -1,40 +1,48 @@
 #![deny(unused_must_use)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::ffi::OsString;
 use std::fmt::Write;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use bridge::handle::{BackendHandle, FrontendHandle};
+use bridge::cli::CliRequest;
+use bridge::handle::FrontendHandle;
 use bridge::message::{MessageToBackend, MessageToFrontend};
 use bridge::quit::QuitCoordinator;
 use clap::Parser;
 use fern::colors::ColoredLevelConfig;
 use native_dialog::DialogBuilder;
 use parking_lot::RwLock;
+use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(Parser, Debug)]
-#[command()]
-struct Cli {
-    /// Instance to launch, instead of opening the launcher
-    #[arg(long)]
-    run_instance: Option<String>,
-    /// Internal function to set traversable ACLs in an elevated context
-    #[cfg(windows)]
-    #[arg(long, hide = false, num_args = 2..)]
-    internal_set_traverse_acls: Option<Vec<std::ffi::OsString>>,
-}
+use crate::cli::Cli;
+use crate::ipc::{PlatformClientStream, PlatformListener, PlatformServerStream, Reply};
 
+mod cli;
+mod ipc;
 pub mod panic;
 
+/// How long to wait for the running launcher, which might still be starting
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            // Also used for --help and --version
+            attach_parent_console();
+            err.exit();
+        },
+    };
+    if cli.command.is_some() {
+        attach_parent_console();
+    }
 
     #[cfg(windows)]
-    if let Some(internal_set_traverse_acls) = cli.internal_set_traverse_acls {
+    if let Some(internal_set_traverse_acls) = cli.internal_set_traverse_acls.clone() {
         if let Err(err) = command::set_traverse_acls(internal_set_traverse_acls) {
             eprintln!("Unable to set traverse ACLs: {err}");
             std::process::exit(1);
@@ -54,8 +62,8 @@ fn main() {
     _ = std::fs::create_dir_all(&launcher_dir);
 
     if !launcher_dir.is_dir() {
-        show_error("Launcher root folder doesn't exist and couldn't be created".into());
-        return;
+        show_startup_error(&cli, "Launcher root folder doesn't exist and couldn't be created".into());
+        std::process::exit(1);
     }
 
     _ = std::env::set_current_dir(&launcher_dir);
@@ -66,12 +74,24 @@ fn main() {
     let lockfile = match OpenOptions::new().read(true).write(true).create(true).open(&lockfile_path) {
         Ok(lockfile) => lockfile,
         Err(err) => {
-            show_error_eprintln(format!("Unable open launcher.lock file: {err}"));
-            return;
+            show_startup_error(&cli, format!("Unable to open launcher.lock file: {err}"));
+            std::process::exit(1);
         },
     };
 
-    if lockfile.try_lock().is_ok() {
+    // Commands only need to know if the launcher is running, so they shouldn't block each other
+    let locked = if cli.command.is_some() {
+        lockfile.try_lock_shared()
+    } else {
+        lockfile.try_lock()
+    };
+
+    if locked.is_ok() {
+        if let Some(command) = &cli.command {
+            drop(lockfile);
+            cli::run_command_without_launcher(command, launcher_dir).print_and_exit();
+        }
+
         setup_launcher_logging(&launcher_dir);
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -103,6 +123,7 @@ fn main() {
         let deadlock_message = Arc::new(RwLock::new(None));
 
         let (backend_recv, backend_handle, frontend_recv, frontend_handle) = bridge::handle::create_pair();
+        let (cli_send, cli_recv) = tokio::sync::mpsc::unbounded_channel();
 
         crate::panic::install_hook(panic_message.clone(), frontend_handle.clone());
         start_deadlock_detection(&deadlock_message, &frontend_handle);
@@ -120,12 +141,11 @@ fn main() {
 
         runtime.spawn({
             let frontend_handle = frontend_handle.clone();
-            let backend_handle = backend_handle.clone();
+            let cli_send = cli_send.clone();
             let listen_cancel = listen_cancel.clone();
-            let mut args = Vec::new();
 
             async move {
-                'listen: loop {
+                loop {
                     tokio::select! {
                         conn = listener.accept() => {
                             let conn = match conn {
@@ -135,41 +155,7 @@ fn main() {
                                     continue;
                                 },
                             };
-                            let mut conn = tokio::io::BufReader::new(conn);
-
-                            use tokio::io::AsyncReadExt;
-                            use tokio::io::AsyncBufReadExt;
-
-                            let mut argc = [0; 1];
-                            if let Err(err) = conn.read_exact(&mut argc).await {
-                                log::error!("Error reading data from listener: {err}");
-                                continue;
-                            }
-
-                            args.clear();
-                            for _ in 0..argc[0] {
-                                let mut buf = Vec::new();
-                                if let Err(err) = conn.read_until(b'\0', &mut buf).await {
-                                    log::error!("Error reading data from listener: {err}");
-                                    continue 'listen;
-                                }
-
-                                if buf.last().copied() != Some(0) {
-                                    log::error!("Error reading data from listener: expected last byte to be NUL byte");
-                                    continue 'listen;
-                                }
-
-                                buf.truncate(buf.len() - 1);
-                                args.push(unsafe { OsString::from_encoded_bytes_unchecked(buf) });
-                            }
-
-                            match Cli::try_parse_from(&args) {
-                                Ok(cli) => run_cli(cli, &frontend_handle, &backend_handle),
-                                Err(err) => {
-                                    log::error!("Error while parsing received arguments: {err}");
-                                    continue 'listen;
-                                },
-                            }
+                            tokio::spawn(handle_connection(conn, frontend_handle.clone(), cli_send.clone()));
                         },
                         _ = listen_cancel.cancelled() => {
                             break;
@@ -193,7 +179,8 @@ fn main() {
             }))
         };
 
-        run_cli(cli, &frontend_handle, &backend_handle);
+        // Errors are shown by the launcher, so the reply isn't needed
+        _ = cli::open_launcher(cli, &frontend_handle, &cli_send);
 
         backend::start(
             runtime,
@@ -201,6 +188,7 @@ fn main() {
             frontend_handle,
             backend_handle.clone(),
             backend_recv,
+            cli_recv,
             quit_handler.fork(),
         );
         frontend::start(
@@ -213,7 +201,9 @@ fn main() {
         );
         log::info!("Quitting...");
     } else {
-        eprintln!("Connecting to existing local socket: {socket:?}");
+        if cli.command.is_none() {
+            eprintln!("Connecting to existing local socket: {socket:?}");
+        }
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -221,196 +211,90 @@ fn main() {
             .build()
             .expect("Failed to initialize Tokio runtime");
 
-        runtime.block_on(async {
-            #[cfg(unix)]
-            let connect = PlatformClientStream::connect(&socket).await;
-            #[cfg(windows)]
-            let connect = PlatformClientStream::connect(std::ffi::OsStr::new("pandora-launcher-socket")).await;
+        attach_parent_console();
 
-            let mut conn = match connect {
-                Ok(conn) => conn,
-                Err(err) => {
-                    show_error_eprintln(format!("Error connecting to local socket: {err}"));
-                    return;
-                },
-            };
-
-            let argc = std::env::args_os().len();
-            if argc >= u8::MAX as usize {
-                show_error_eprintln(format!("Too many arguments"));
-                return;
-            }
-
-            let mut bytes = Vec::new();
-            bytes.push(argc as u8);
-            for arg in std::env::args_os() {
-                bytes.extend(arg.as_encoded_bytes());
-                bytes.push(0);
-            }
-
-            use tokio::io::AsyncWriteExt;
-            if let Err(err) = conn.write_all(&bytes).await {
-                show_error_eprintln(format!("Error sending request to local socket: {err}"));
-                return;
-            }
-        });
-    }
-}
-
-struct PlatformListener {
-    #[cfg(unix)]
-    listener: tokio::net::UnixListener,
-    #[cfg(windows)]
-    pipe_name: std::ffi::OsString,
-    #[cfg(windows)]
-    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
-}
-
-struct PlatformServerStream {
-    #[cfg(unix)]
-    stream: tokio::net::UnixStream,
-    #[cfg(windows)]
-    server: tokio::net::windows::named_pipe::NamedPipeServer,
-}
-
-struct PlatformClientStream {
-    #[cfg(unix)]
-    stream: tokio::net::UnixStream,
-    #[cfg(windows)]
-    client: tokio::net::windows::named_pipe::NamedPipeClient,
-}
-
-#[cfg(unix)]
-impl PlatformListener {
-    fn bind(local_path: &Path) -> std::io::Result<Self> {
-        Ok(Self {
-            listener: tokio::net::UnixListener::bind(local_path)?,
-        })
-    }
-
-    async fn accept(&mut self) -> std::io::Result<PlatformServerStream> {
-        let (stream, _) = self.listener.accept().await?;
-        Ok(PlatformServerStream { stream })
-    }
-}
-
-#[cfg(windows)]
-impl PlatformListener {
-    fn bind(global_name: &std::ffi::OsStr) -> std::io::Result<Self> {
-        let mut pipe_name = std::ffi::OsString::new();
-        pipe_name.push(r"\\.\pipe\");
-        pipe_name.push(global_name);
-
-        let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
-            .access_outbound(false)
-            .first_pipe_instance(true)
-            .create(&pipe_name)?;
-
-        Ok(Self { pipe_name, pipe })
-    }
-
-    async fn accept(&mut self) -> std::io::Result<PlatformServerStream> {
-        self.pipe.connect().await?;
-        let old_pipe = std::mem::replace(
-            &mut self.pipe,
-            tokio::net::windows::named_pipe::ServerOptions::new()
-                .access_outbound(false)
-                .create(&self.pipe_name)?,
-        );
-        Ok(PlatformServerStream { server: old_pipe })
-    }
-}
-
-impl PlatformServerStream {
-    #[cfg(unix)]
-    fn project(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut tokio::net::UnixStream> {
-        unsafe { self.map_unchecked_mut(|s| &mut s.stream) }
-    }
-
-    #[cfg(windows)]
-    fn project(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut tokio::net::windows::named_pipe::NamedPipeServer> {
-        unsafe { self.map_unchecked_mut(|s| &mut s.server) }
-    }
-}
-
-impl tokio::io::AsyncRead for PlatformServerStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncRead::poll_read(self.project(), cx, buf)
-    }
-}
-
-#[cfg(unix)]
-impl PlatformClientStream {
-    async fn connect(local_path: &Path) -> std::io::Result<Self> {
-        Ok(Self {
-            stream: tokio::net::UnixStream::connect(local_path).await?,
-        })
-    }
-
-    fn project(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut tokio::net::UnixStream> {
-        unsafe { self.map_unchecked_mut(|s| &mut s.stream) }
-    }
-}
-
-#[cfg(windows)]
-impl PlatformClientStream {
-    async fn connect(global_name: &std::ffi::OsStr) -> std::io::Result<Self> {
-        let mut pipe_name = std::ffi::OsString::new();
-        pipe_name.push(r"\\.\pipe\");
-        pipe_name.push(global_name);
-
-        loop {
-            match tokio::net::windows::named_pipe::ClientOptions::new().read(false).open(&pipe_name) {
-                Ok(client) => return Ok(Self { client }),
-                Err(e) if e.raw_os_error() == Some(231) => (), // ERROR_PIPE_BUSY
-                Err(e) => return Err(e),
-            }
-
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        match runtime.block_on(forward_args(&socket)) {
+            Ok(Some(reply)) => reply.print_and_exit(),
+            // Older versions never reply, so only fail if something was requested
+            Ok(None) => {
+                if cli.command.is_some() || cli.run_instance.is_some() {
+                    Reply::error(
+                        "The running launcher didn't reply. It might be an older version, or be quitting".into(),
+                    )
+                    .print_and_exit();
+                }
+            },
+            Err(error) => {
+                show_startup_error(&cli, error);
+                std::process::exit(1);
+            },
         }
     }
+}
 
-    fn project(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut tokio::net::windows::named_pipe::NamedPipeClient> {
-        unsafe { self.map_unchecked_mut(|s| &mut s.client) }
+/// Sends the arguments of this process to the running launcher
+async fn forward_args(socket: &Path) -> Result<Option<Reply>, String> {
+    #[cfg(unix)]
+    let connect = PlatformClientStream::connect(socket).await;
+    #[cfg(windows)]
+    let connect = {
+        _ = socket;
+        PlatformClientStream::connect(std::ffi::OsStr::new("pandora-launcher-socket")).await
+    };
+
+    let mut conn = connect.map_err(|err| format!("Error connecting to local socket: {err}"))?;
+
+    let args: Vec<_> = std::env::args_os().collect();
+    ipc::write_args(&mut conn, &args)
+        .await
+        .map_err(|err| format!("Error sending request to local socket: {err}"))?;
+
+    match tokio::time::timeout(REPLY_TIMEOUT, ipc::read_reply(&mut conn)).await {
+        Ok(reply) => Ok(reply),
+        Err(_) => Err("Timed out waiting for the running launcher to reply".into()),
     }
 }
 
-impl tokio::io::AsyncWrite for PlatformClientStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(self.project(), cx, buf)
-    }
+/// Handles arguments sent by another process using `forward_args`
+async fn handle_connection(
+    conn: PlatformServerStream,
+    frontend_handle: FrontendHandle,
+    cli_send: UnboundedSender<CliRequest>,
+) {
+    let mut conn = tokio::io::BufReader::new(conn);
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(self.project(), cx)
-    }
+    let args = match tokio::time::timeout(CONNECTION_TIMEOUT, ipc::read_args(&mut conn)).await {
+        Ok(Ok(args)) => args,
+        Ok(Err(err)) => {
+            log::error!("Error reading data from listener: {err}");
+            return;
+        },
+        Err(_) => {
+            log::error!("Timed out reading data from listener");
+            return;
+        },
+    };
 
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(self.project(), cx)
-    }
+    let reply = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli::run_cli(cli, &frontend_handle, &cli_send).await,
+        Err(err) => {
+            log::error!("Error while parsing received arguments: {err}");
+            Reply::error(err.to_string())
+        },
+    };
+
+    // Older versions don't wait for a reply, so failing to send it is fine
+    _ = tokio::time::timeout(CONNECTION_TIMEOUT, ipc::write_reply(&mut conn, &reply)).await;
 }
 
-fn run_cli(cli: Cli, frontend: &FrontendHandle, backend: &BackendHandle) {
-    frontend.send(MessageToFrontend::OpenOrFocusMainWindow);
-
-    if let Some(run_instance) = cli.run_instance {
-        backend.send(bridge::message::MessageToBackend::StartInstanceByName {
-            name: run_instance,
-            quick_play: None,
-        });
+/// Release builds on Windows aren't console applications, so to be able to
+/// print anything we need to attach to the console we were started from
+fn attach_parent_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // Fails if we weren't started from a console or already have one, neither is a problem
+        _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
@@ -441,8 +325,12 @@ fn show_error(error: String) {
         .show();
 }
 
-fn show_error_eprintln(error: String) {
+/// Commands are used in scripts, so they shouldn't open a dialog
+fn show_startup_error(cli: &Cli, error: String) {
     eprintln!("{}", error);
+    if cli.command.is_some() {
+        return;
+    }
     _ = DialogBuilder::message()
         .set_level(native_dialog::MessageLevel::Error)
         .set_title("An error occurred")

@@ -73,7 +73,7 @@ impl Page for InstancePage {
                     .icon(PandoraIcon::Play)
                     .label(t::instance::start::label())
                     .on_click(move |_, window, cx| {
-                        root::start_instance(id, name.clone(), None, &data, window, cx);
+                        root::start_instance(id, name.clone(), None, None, &data, window, cx);
                     })
                     .into_any_element(),
                 InstanceStatus::Launching => Button::new("launching")
@@ -142,6 +142,7 @@ impl Page for InstancePage {
                                                             root::start_instance(
                                                                 id,
                                                                 name.clone(),
+                                                                None,
                                                                 None,
                                                                 &data,
                                                                 window,

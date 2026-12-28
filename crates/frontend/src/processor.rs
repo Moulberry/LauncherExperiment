@@ -268,6 +268,22 @@ impl Processor {
                 self.main_window_hidden.store(false, std::sync::atomic::Ordering::SeqCst);
                 self.process_messages_waiting_for_window(cx);
             },
+            MessageToFrontend::StartInstance { .. } => {
+                self.with_main_window(message, cx, |processor, message, window, cx| {
+                    let MessageToFrontend::StartInstance {
+                        id,
+                        name,
+                        quick_play,
+                        account,
+                    } = message
+                    else {
+                        unreachable!();
+                    };
+
+                    let name = SharedString::from(name.as_str());
+                    crate::root::start_instance(id, name, quick_play, account, &processor.data, window, cx);
+                });
+            },
             MessageToFrontend::RootFolderChanged { new_path } => {
                 crate::init_launcher_dir(cx, new_path);
                 cx.refresh_windows();

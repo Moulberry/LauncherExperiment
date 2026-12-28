@@ -693,67 +693,17 @@ impl BackendState {
                 }
             },
             MessageToBackend::KillInstance { id } => {
-                let mut instance_state = self.instance_state.write();
-                let Some(instance) = instance_state.instances.get_mut(id) else {
-                    self.send.send_error("Can't kill instance, unknown id");
-                    return;
-                };
-
-                if instance.processes.is_empty() && instance.closing_processes.is_empty() {
-                    self.send.send_error("Can't kill instance, instance wasn't running");
-                    return;
-                }
-
-                for (process, _) in instance.closing_processes.drain(..) {
-                    let result = process.kill();
-
-                    if let Err(err) = result {
-                        self.send.send_error("Failed to kill instance");
-                        log::error!("Failed to kill instance: {err:?}");
-                    }
-                }
-
-                let now = Instant::now();
-                for mut process in instance.processes.drain(..) {
-                    let mut result = process.close();
-                    if result.is_err() {
-                        result = process.kill();
-                    } else {
-                        instance.closing_processes.push((process, now + Duration::from_secs(3)));
-                    }
-
-                    if let Err(err) = result {
-                        self.send.send_error("Failed to kill instance");
-                        log::error!("Failed to kill instance: {err:?}");
-                    }
-                }
-
-                instance.update_session();
-                self.send.send(instance.create_modify_message());
-                self.restore_mods_folder_if_stopped(instance);
-            },
-            MessageToBackend::StartInstanceByName { name, quick_play } => {
-                let mut id = None;
-
-                for instance in self.instance_state.read().instances.iter() {
-                    if instance.name == &name {
-                        id = Some(instance.id);
-                        break;
-                    } else if instance.name.eq_ignore_ascii_case(&name) {
-                        id = Some(instance.id);
-                    }
-                }
-
-                if let Some(id) = id {
-                    self.start_instance(id, quick_play, None, Default::default())
+                if let Err(error) = self.kill_instance(id) {
+                    self.send.send_error(error);
                 }
             },
             MessageToBackend::StartInstance {
                 id,
                 quick_play,
+                account,
                 live_game_output,
                 modal_action,
-            } => self.start_instance(id, quick_play, live_game_output, modal_action),
+            } => self.start_instance(id, quick_play, account, live_game_output, modal_action),
             MessageToBackend::StartQuickplayInstance {
                 preset,
                 minecraft_version,
@@ -773,7 +723,7 @@ impl BackendState {
                 let Some(id) = self.setup_quickplay_instance(preset, minecraft_version, &modal_action).await else {
                     return;
                 };
-                self.start_instance(id, quick_play, live_game_output, modal_action)
+                self.start_instance(id, quick_play, None, live_game_output, modal_action)
             },
             MessageToBackend::SetContentEnabled {
                 id,
@@ -2734,17 +2684,59 @@ impl BackendState {
         });
     }
 
+    pub fn kill_instance(&self, id: InstanceID) -> Result<(), &'static str> {
+        let mut instance_state = self.instance_state.write();
+        let Some(instance) = instance_state.instances.get_mut(id) else {
+            return Err("Can't kill instance, unknown id");
+        };
+
+        if instance.processes.is_empty() && instance.closing_processes.is_empty() {
+            return Err("Can't kill instance, instance wasn't running");
+        }
+
+        let mut failed = false;
+
+        for (process, _) in instance.closing_processes.drain(..) {
+            if let Err(err) = process.kill() {
+                log::error!("Failed to kill instance: {err:?}");
+                failed = true;
+            }
+        }
+
+        let now = Instant::now();
+        for mut process in instance.processes.drain(..) {
+            let mut result = process.close();
+            if result.is_err() {
+                result = process.kill();
+            } else {
+                instance.closing_processes.push((process, now + Duration::from_secs(3)));
+            }
+
+            if let Err(err) = result {
+                log::error!("Failed to kill instance: {err:?}");
+                failed = true;
+            }
+        }
+
+        instance.update_session();
+        self.send.send(instance.create_modify_message());
+        self.restore_mods_folder_if_stopped(instance);
+
+        if failed { Err("Failed to kill instance") } else { Ok(()) }
+    }
+
     /// Starts logging in without blocking the main loop, which then calls `continue_launch`
     fn start_instance(
         self: &Arc<Self>,
         id: InstanceID,
         quick_play: Option<QuickPlayLaunch>,
+        account: Option<Uuid>,
         live_game_output: Option<tokio::sync::oneshot::Sender<tokio::sync::mpsc::UnboundedReceiver<GameOutputMsg>>>,
         modal_action: ModalAction,
     ) {
         let keepalive = KeepAlive::new();
 
-        let preferred_account = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
+        let instance_account = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
             if let Some(launch_keepalive) = &instance.launch_keepalive
                 && launch_keepalive.is_alive()
             {
@@ -2773,7 +2765,7 @@ impl BackendState {
 
         tokio::task::spawn(async move {
             let backend = guard.backend.clone();
-            match backend.get_login_info(&guard.modal_action, preferred_account).await {
+            match backend.get_login_info(&guard.modal_action, account.or(instance_account)).await {
                 Ok(login_info) => {
                     _ = backend.pending_launch_send.send(PendingLaunch {
                         guard,

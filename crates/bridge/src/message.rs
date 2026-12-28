@@ -164,13 +164,11 @@ pub enum MessageToBackend {
     KillInstance {
         id: InstanceID,
     },
-    StartInstanceByName {
-        name: String,
-        quick_play: Option<QuickPlayLaunch>,
-    },
     StartInstance {
         id: InstanceID,
         quick_play: Option<QuickPlayLaunch>,
+        /// Overrides the account for this launch
+        account: Option<Uuid>,
         live_game_output: Option<tokio::sync::oneshot::Sender<tokio::sync::mpsc::UnboundedReceiver<GameOutputMsg>>>,
         modal_action: ModalAction,
     },
@@ -449,6 +447,12 @@ pub enum MessageToFrontend {
         update: UpdatePrompt,
     },
     OpenOrFocusMainWindow,
+    StartInstance {
+        id: InstanceID,
+        name: Ustr,
+        quick_play: Option<QuickPlayLaunch>,
+        account: Option<Uuid>,
+    },
     ManualCurseforgeDownloadsRequired {
         request: ManualCurseforgeDownloadRequest,
     },

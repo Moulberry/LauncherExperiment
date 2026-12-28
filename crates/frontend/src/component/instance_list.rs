@@ -449,7 +449,7 @@ fn render_play_button(item: &InstanceEntry, index: usize, data: DataEntities) ->
             .success()
             .label(t::instance::start::label())
             .on_click(move |_, window, cx| {
-                root::start_instance(id, name.clone(), None, &data, window, cx);
+                root::start_instance(id, name.clone(), None, None, &data, window, cx);
             }),
         InstanceStatus::Launching => Button::new(("launching", index)).warning().label("..."),
         InstanceStatus::Stopping => Button::new(("launching", index)).danger().label("..."),

@@ -16,6 +16,7 @@ use auth::{
     serve_redirect::{self, ProcessAuthorizationError},
 };
 use bridge::{
+    cli::CliRequest,
     handle::{BackendHandle, BackendReceiver, FrontendHandle},
     install::{ContentDownload, ContentInstall, ContentInstallFile, ContentInstallPath},
     instance::{
@@ -162,6 +163,7 @@ pub fn start(
     send: FrontendHandle,
     self_handle: BackendHandle,
     recv: BackendReceiver,
+    cli_recv: UnboundedReceiver<CliRequest>,
     quit_handler: QuitCoordinator,
 ) {
     let directories = Arc::new(LauncherDirectories::new(launcher_dir));
@@ -258,7 +260,7 @@ pub fn start(
         state.load_all_instances().await;
     });
 
-    runtime.spawn(state.start(recv, watcher_rx, account_request_recv, pending_launch_recv));
+    runtime.spawn(state.start(recv, cli_recv, watcher_rx, account_request_recv, pending_launch_recv));
 
     std::mem::forget(runtime);
 }
@@ -362,6 +364,7 @@ impl BackendState {
     async fn start(
         self,
         recv: BackendReceiver,
+        cli_recv: UnboundedReceiver<CliRequest>,
         watcher_rx: Receiver<notify_debouncer_full::DebounceEventResult>,
         account_request_recv: UnboundedReceiver<MessageToBackend>,
         pending_launch_recv: UnboundedReceiver<PendingLaunch>,
@@ -376,7 +379,9 @@ impl BackendState {
         // Pre-fetch version manifest
         self.meta.preload(MinecraftVersionManifestMetadataItem);
 
-        Arc::new(self).handle(recv, watcher_rx, account_request_recv, pending_launch_recv).await;
+        let backend = Arc::new(self);
+        tokio::task::spawn(backend.clone().handle_cli_requests(cli_recv));
+        backend.handle(recv, watcher_rx, account_request_recv, pending_launch_recv).await;
     }
 
     pub async fn load_all_instances(&self) {

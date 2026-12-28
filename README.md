@@ -14,6 +14,27 @@ Work in progress
 - No third-party metadata servers (no downtime, no delay when MC updates)
 - Automatic redaction of sensitive information (i.e. access tokens) in logs
 
+## Command Line
+```sh
+# Launch an instance, optionally joining a world, server or realm
+pandora_launcher --run-instance "My Instance"
+pandora_launcher --run-instance "My Instance" --world "New World"
+pandora_launcher --run-instance "My Instance" --server play.example.com
+pandora_launcher --run-instance "My Instance" --realm 1234567
+
+# Use a different account for this launch, by username or uuid
+pandora_launcher --run-instance "My Instance" --account Steve
+
+# These don't open the launcher
+pandora_launcher list
+pandora_launcher list --json
+pandora_launcher kill "My Instance"
+```
+
+- `--world` takes the name of the folder inside `saves`, which can differ from the name shown ingame
+- Joining on launch needs a version of Minecraft that supports it (1.20 and above)
+- The exit code is 0 if successful. If the launcher is already open, `--run-instance` returns once the launch has started, not once the game is running
+
 ## FAQ
 
 ### Discord Server

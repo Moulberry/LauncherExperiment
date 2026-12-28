@@ -9,6 +9,8 @@ mod account;
 mod arcfactory;
 mod backend_filesystem;
 mod backend_handler;
+mod cli;
+pub use cli::list_instances_from_disk;
 mod curseforge_manual_download;
 mod directories;
 mod duplicate;

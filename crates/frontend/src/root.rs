@@ -17,6 +17,7 @@ use gpui_component::{ActiveTheme, Root, Theme, scroll::ScrollableElement, v_flex
 use rustc_hash::FxHashSet;
 use schema::quickplay::QuickplayPreset;
 use ustr::Ustr;
+use uuid::Uuid;
 
 use crate::{
     Backwards, CloseWindow, Forwards, OpenSettings,
@@ -196,6 +197,7 @@ pub fn start_instance(
     id: InstanceID,
     name: SharedString,
     quick_play: Option<QuickPlayLaunch>,
+    account: Option<Uuid>,
     data: &DataEntities,
     window: &mut Window,
     cx: &mut App,
@@ -221,6 +223,7 @@ pub fn start_instance(
     data.backend_handle.send(MessageToBackend::StartInstance {
         id,
         quick_play,
+        account,
         live_game_output,
         modal_action: modal_action.clone(),
     });

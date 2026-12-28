@@ -5913,8 +5913,12 @@ dependencies = [
  "log",
  "native-dialog",
  "parking_lot",
+ "schema",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
+ "windows 0.62.2",
  "winresource",
 ]
 

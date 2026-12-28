@@ -36,7 +36,8 @@ use schema::{
     maven::MavenCoordinate,
     version::{
         GameLibrary, GameLibraryArtifact, GameLibraryDownloads, GameLibraryExtractOptions, GameLogging, LaunchArgument,
-        LaunchArgumentValue, MinecraftVersion, OsArch, OsName, PartialMinecraftVersion, Rule, RuleAction,
+        LaunchArgumentValue, LaunchArguments, MinecraftVersion, OsArch, OsName, PartialMinecraftVersion, Rule,
+        RuleAction,
     },
     version_manifest::MinecraftVersionManifest,
 };
@@ -150,6 +151,15 @@ impl Launcher {
         };
 
         launch_tracker.add_count(1);
+
+        if let Some(quick_play) = &quick_play
+            && !supports_quick_play(version_info.arguments.as_ref(), quick_play)
+        {
+            self.sender.send_warning(format!(
+                "Minecraft {} doesn't support joining a world, server or realm on launch",
+                instance_info.minecraft_version
+            ));
+        }
 
         let _ = std::fs::create_dir_all(&dot_minecraft_path);
 
@@ -2643,6 +2653,27 @@ fn path_is_normal(path: impl AsRef<Path>) -> bool {
     true
 }
 
+fn supports_quick_play(arguments: Option<&LaunchArguments>, quick_play: &QuickPlayLaunch) -> bool {
+    let Some(arguments) = arguments else {
+        return false;
+    };
+
+    arguments.game.iter().any(|argument| {
+        let LaunchArgument::Ruled(ruled) = argument else {
+            return false;
+        };
+        ruled
+            .rules
+            .iter()
+            .filter_map(|rule| rule.features.as_ref())
+            .any(|features| match quick_play {
+                QuickPlayLaunch::Singleplayer(_) => features.is_quick_play_singleplayer,
+                QuickPlayLaunch::Multiplayer(_) => features.is_quick_play_multiplayer,
+                QuickPlayLaunch::Realms(_) => features.is_quick_play_realms,
+            })
+    })
+}
+
 fn expand_forge_argument<'a>(argument: &'a str, map: &FxHashMap<String, OsString>) -> Cow<'a, OsStr> {
     let mut builder = OsString::new();
     let mut copied_to_builder = 0;
@@ -2666,4 +2697,37 @@ fn expand_forge_argument<'a>(argument: &'a str, map: &FxHashMap<String, OsString
         return Cow::Owned(builder);
     }
     Cow::Borrowed(OsStr::new(argument))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_play_support() {
+        let server = QuickPlayLaunch::Multiplayer("localhost".into());
+        let realm = QuickPlayLaunch::Realms("1".into());
+
+        // 1.12.2 and below don't have `arguments`
+        assert!(!supports_quick_play(None, &server));
+
+        let old: LaunchArguments = serde_json::from_str(
+            r#"{"game": ["--username", {
+                "rules": [{"action": "allow", "features": {"is_demo_user": true}}],
+                "value": "--demo"
+            }]}"#,
+        )
+        .unwrap();
+        assert!(!supports_quick_play(Some(&old), &server));
+
+        let new: LaunchArguments = serde_json::from_str(
+            r#"{"game": [{
+                "rules": [{"action": "allow", "features": {"is_quick_play_multiplayer": true}}],
+                "value": ["--quickPlayMultiplayer", "${quickPlayMultiplayer}"]
+            }]}"#,
+        )
+        .unwrap();
+        assert!(supports_quick_play(Some(&new), &server));
+        assert!(!supports_quick_play(Some(&new), &realm));
+    }
 }
