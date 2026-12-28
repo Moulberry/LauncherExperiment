@@ -7,6 +7,7 @@ pub mod delete_instance;
 pub mod duplicate_instance;
 pub mod export_instance;
 pub mod generic;
+pub mod import_from_github;
 pub mod manual_curseforge_downloads;
 pub mod modrinth_install;
 pub mod move_instance_to_group;

@@ -9,7 +9,7 @@ use std::{
 use auth::{credentials::AccountCredentials, models::MinecraftAccessToken, secret::PlatformSecretStorage};
 use bridge::{
     install::{ContentDownload, ContentInstall, ContentInstallFile, ContentInstallPath, InstallTarget},
-    instance::{ContentFolder, ContentSummary, ContentType, InstanceContentID, InstanceID},
+    instance::{ContentFolder, ContentSummary, ContentType, InstanceContentID, InstanceContentSummary, InstanceID},
     keep_alive::KeepAlive,
     message::{
         AccountCapesResult, AccountSkinResult, EmbeddedOrRaw, GameOutputMsg, LogFiles, MessageToBackend,
@@ -17,7 +17,6 @@ use bridge::{
     },
     meta::MetadataResult,
     modal_action::{ModalAction, ModalActionVisitUrl, ProgressTrackerFinishType},
-    safe_path::SafePath,
     serial::AtomicOptionSerial,
 };
 use futures::TryFutureExt;
@@ -31,11 +30,11 @@ use schema::{
     loader::Loader,
     minecraft_profile::{MinecraftProfileResponse, SkinVariant},
     modrinth::{ModrinthLoader, ModrinthVersionsFromHashesRequest},
+    pakku::PakkuGithubOrigin,
     quickplay::QuickplayPreset,
     version::{LaunchArgument, LaunchArgumentValue},
 };
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
 use strum::IntoEnumIterator;
 use tokio::{
     io::AsyncBufReadExt,
@@ -69,6 +68,10 @@ use crate::{
     pakku::{PakkuError, PakkuPack},
     skin_manager::SkinManager,
 };
+
+fn pakku_error_message(error: PakkuError) -> Arc<str> {
+    error.to_string().into()
+}
 
 impl BackendState {
     /// Reads a .mrpack file or a Pakku modpack (folder or zip), so that it can be installed into a new instance
@@ -132,40 +135,160 @@ impl BackendState {
         tracker.set_count(1);
         tracker.set_finished(ProgressTrackerFinishType::from_err(pack.is_err()));
 
-        let to_message = |error: PakkuError| -> Arc<str> { error.to_string().into() };
-        let mut pack = pack.map_err(to_message)?;
+        self.prepare_instance_from_pakku(pack.map_err(pakku_error_message)?, modal_action).await
+    }
 
-        self.download_unhashed_pakku_files(&mut pack, modal_action).await.map_err(to_message)?;
-        if modal_action.has_requested_cancel() {
-            return Err(to_message(PakkuError::Cancelled));
+    async fn create_prepared_instance(
+        self: &Arc<Self>,
+        content_install: Result<ContentInstall, Arc<str>>,
+        modal_action: ModalAction,
+    ) {
+        match content_install {
+            Ok(content_install) => {
+                self.install_content(content_install, modal_action.clone()).await;
+                modal_action.set_finished();
+                self.send.send(MessageToFrontend::Refresh);
+            },
+            Err(error) => modal_action.set_finished_with_error(error),
         }
+    }
 
+    async fn prepare_instance_from_github(
+        &self,
+        link: &str,
+        modal_action: &ModalAction,
+    ) -> Result<ContentInstall, Arc<str>> {
+        let origin = self.find_pakku_origin(link).await.map_err(pakku_error_message)?;
+        let pack = self.download_pakku_pack(origin, modal_action).await.map_err(pakku_error_message)?;
+        self.prepare_instance_from_pakku(pack, modal_action).await
+    }
+
+    async fn prepare_instance_from_pakku(
+        &self,
+        pack: PakkuPack,
+        modal_action: &ModalAction,
+    ) -> Result<ContentInstall, Arc<str>> {
         let name = pack.name.clone();
         let minecraft_version = pack.minecraft_version.clone();
         let loader = pack.loader;
         let loader_version = pack.loader_version.clone();
-
-        let filename = format!("{}.zip", sanitize_filename::sanitize(&*name));
         let path = ContentInstallPath::InContentFolder {
             folder: Some(ContentFolder::Mods),
-            path: Some(SafePath::new(&filename).ok_or("Unable to determine filename for modpack")?),
+            path: Some(pack.filename().ok_or("Unable to determine filename for modpack")?),
         };
 
-        let content_library_dir = self.directories.content_library_dir.clone();
-        let library_path = tokio::task::spawn_blocking(move || {
-            let bytes = pack.write()?;
-            let hash = Sha1::digest(&bytes).into();
-            let library_path = crate::fs::create_content_library_path(&content_library_dir, hash, Some("zip"));
-            crate::fs::write_safe(&library_path, &bytes)?;
-            Ok(library_path)
-        })
-        .await
-        .unwrap()
-        .map_err(to_message)?;
+        let library_path = self.store_pakku_pack(pack, modal_action).await.map_err(pakku_error_message)?;
 
         Ok(self
             .modpack_content_install(name, minecraft_version, loader, loader_version, path, library_path)
             .await)
+    }
+
+    /// Replaces a modpack installed from GitHub with the version from `commit`
+    async fn update_pakku_modpack(
+        self: &Arc<Self>,
+        id: InstanceID,
+        summary: InstanceContentSummary,
+        commit: Arc<str>,
+        modal_action: &ModalAction,
+    ) -> Result<(), Arc<str>> {
+        let ContentType::PakkuModpack {
+            minecraft_version: old_minecraft_version,
+            loader: old_loader,
+            loader_version: old_loader_version,
+            origin: Some(origin),
+            ..
+        } = &summary.content_summary.extra
+        else {
+            return Err("Can't update modpack, it wasn't installed from GitHub".into());
+        };
+
+        let origin = PakkuGithubOrigin {
+            commit,
+            ..origin.clone()
+        };
+        let pack = self.download_pakku_pack(origin, modal_action).await.map_err(pakku_error_message)?;
+
+        let get_configuration = || {
+            let mut instance_state = self.instance_state.write();
+            let configuration = instance_state.instances.get_mut(id)?.configuration.get();
+            Some((
+                configuration.minecraft_version,
+                configuration.loader,
+                configuration.preferred_loader_version,
+            ))
+        };
+        const UNKNOWN_INSTANCE: &str = "Can't update modpack, unknown instance id";
+        let (minecraft_version, loader, _) = get_configuration().ok_or(UNKNOWN_INSTANCE)?;
+
+        // Changing the version can irreversibly upgrade worlds, so this has to be done by the user
+        let changed_target = pack.minecraft_version != *old_minecraft_version || pack.loader != *old_loader;
+        let matches_instance = pack.minecraft_version.as_ref() == minecraft_version.as_str() && pack.loader == loader;
+        if changed_target && !matches_instance {
+            return Err(format!(
+                "This update is for {} {}, but the instance uses {} {}.\nBack up your worlds, change the version in the instance settings and then check for updates again",
+                pack.loader.pretty_name(),
+                pack.minecraft_version,
+                loader.pretty_name(),
+                minecraft_version,
+            )
+            .into());
+        }
+
+        let new_loader_version = match &pack.loader_version {
+            Some(version) => self.resolve_modpack_loader_version(&pack.minecraft_version, pack.loader, version).await,
+            None => None,
+        };
+        let old_loader_version = match old_loader_version {
+            Some(version) => self.resolve_modpack_loader_version(old_minecraft_version, *old_loader, version).await,
+            None => None,
+        };
+
+        let mut filename = pack.filename().ok_or("Unable to determine filename for modpack")?;
+        if !summary.enabled {
+            filename = filename.with_added_extension("disabled");
+        }
+        let new_path = summary
+            .relative_path
+            .with_file_name(filename.as_str())
+            .ok_or("Unable to determine filename for modpack")?;
+
+        let pack_loader = pack.loader;
+        let library_path = self.store_pakku_pack(pack, modal_action).await.map_err(pakku_error_message)?;
+
+        let content_install = ContentInstall {
+            target: InstallTarget::Instance(id),
+            loader,
+            minecraft_version,
+            files: Arc::from([ContentInstallFile {
+                replace_old: Some(summary.instance_path()),
+                path: ContentInstallPath::InContentFolder {
+                    folder: Some(summary.content_folder),
+                    path: Some(new_path),
+                },
+                download: ContentDownload::File { path: library_path },
+                content_source: ContentSource::Manual,
+                reason: ContentInstallReason::Update,
+            }]),
+        };
+        self.install_content(content_install, modal_action.clone()).await;
+        if let Some(error) = modal_action.get_error_message() {
+            return Err(error);
+        }
+
+        // Keep the version if it was changed by the user
+        let (_, loader, loader_version) = get_configuration().ok_or(UNKNOWN_INSTANCE)?;
+        if loader == pack_loader
+            && loader_version != new_loader_version
+            && (changed_target || loader_version == old_loader_version)
+            && let Some(instance) = self.instance_state.write().instances.get_mut(id)
+        {
+            instance.configuration.modify(|configuration| {
+                configuration.preferred_loader_version = new_loader_version;
+            });
+        }
+
+        Ok(())
     }
 
     async fn modpack_content_install(
@@ -784,14 +907,16 @@ impl BackendState {
                 let this = self.clone();
 
                 tokio::spawn(async move {
-                    match this.prepare_instance_from_file(file, &modal_action).await {
-                        Ok(content_install) => {
-                            this.install_content(content_install, modal_action.clone()).await;
-                            modal_action.set_finished();
-                            this.send.send(MessageToFrontend::Refresh);
-                        },
-                        Err(error) => modal_action.set_finished_with_error(error),
-                    }
+                    let content_install = this.prepare_instance_from_file(file, &modal_action).await;
+                    this.create_prepared_instance(content_install, modal_action).await;
+                });
+            },
+            MessageToBackend::CreateInstanceFromGithub { link, modal_action } => {
+                let this = self.clone();
+
+                tokio::spawn(async move {
+                    let content_install = this.prepare_instance_from_github(&link, &modal_action).await;
+                    this.create_prepared_instance(content_install, modal_action).await;
                 });
             },
             MessageToBackend::DeleteContent {
@@ -883,7 +1008,31 @@ impl BackendState {
                         let semaphore = &semaphore;
                         let meta = &meta;
                         let tracker = &tracker;
+                        let this = &*self;
                         futures.push(async move {
+                            if let ContentType::PakkuModpack { origin: Some(origin), .. } = &summary.content_summary.extra {
+                                let permit = semaphore.acquire().await.unwrap();
+                                let latest_commit = this.find_latest_pakku_commit(
+                                    &origin.owner,
+                                    &origin.repo,
+                                    origin.reference.as_deref(),
+                                    origin.path.as_deref(),
+                                ).await;
+                                drop(permit);
+                                tracker.add_count(1);
+
+                                return Ok(match latest_commit {
+                                    Ok(commit) if commit == origin.commit => ContentUpdateAction::AlreadyUpToDate,
+                                    Ok(commit) => ContentUpdateAction::Pakku { commit },
+                                    Err(PakkuError::GithubNotFound) => ContentUpdateAction::ErrorNotFound,
+                                    Err(error) => {
+                                        // Don't prevent other content from being checked
+                                        this.send.send_warning(format!("Unable to check for modpack updates: {error}"));
+                                        ContentUpdateAction::CheckFailed
+                                    },
+                                });
+                            }
+
                             match source {
                                 ContentSource::Manual => {
                                     tracker.add_count(1);
@@ -1086,6 +1235,7 @@ impl BackendState {
                 content_ids,
                 modal_action,
             } => {
+                let mut pakku_updates = Vec::new();
                 let content_installs = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
                     let configuration = instance.configuration.get();
                     let (loader, minecraft_version) = (configuration.loader, configuration.minecraft_version);
@@ -1126,6 +1276,13 @@ impl BackendState {
                             ContentUpdateAction::ManualInstall => {
                                 self.send.send_error("Can't update mod in instance, mod was manually installed");
                                 continue;
+                            },
+                            ContentUpdateAction::CheckFailed => {
+                                self.send.send_error("Can't update mod in instance, unable to check for updates");
+                                continue;
+                            },
+                            ContentUpdateAction::Pakku { commit } => {
+                                pakku_updates.push((mod_summary.clone(), commit));
                             },
                             ContentUpdateAction::Modrinth { file, project_id } => {
                                 let Some(mut new_path) = mod_summary.relative_path.with_file_name(&*file.filename)
@@ -1229,8 +1386,25 @@ impl BackendState {
                 for content_install in content_installs {
                     self.install_content(content_install, modal_action.clone()).await;
                 }
-                modal_action.set_finished();
-                self.send.send(MessageToFrontend::Refresh);
+                if pakku_updates.is_empty() {
+                    modal_action.set_finished();
+                    self.send.send(MessageToFrontend::Refresh);
+                    return;
+                }
+
+                // Modpacks can be large, don't block other messages while downloading them
+                let this = self.clone();
+                tokio::spawn(async move {
+                    for (summary, commit) in pakku_updates {
+                        if let Err(error) = this.update_pakku_modpack(id, summary, commit, &modal_action).await {
+                            modal_action.set_finished_with_error(error);
+                            this.send.send(MessageToFrontend::Refresh);
+                            return;
+                        }
+                    }
+                    modal_action.set_finished();
+                    this.send.send(MessageToFrontend::Refresh);
+                });
             },
             MessageToBackend::UnzipModpack {
                 id,

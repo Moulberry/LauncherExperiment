@@ -53,6 +53,11 @@ pub enum ContentUpdateAction {
         file: CurseforgeFile,
         project_id: u32,
     },
+    Pakku {
+        commit: Arc<str>,
+    },
+    /// The check can be tried again
+    CheckFailed,
 }
 
 impl ContentUpdateAction {
@@ -64,6 +69,8 @@ impl ContentUpdateAction {
             ContentUpdateAction::ManualInstall => ContentUpdateStatus::ManualInstall,
             ContentUpdateAction::Modrinth { .. } => ContentUpdateStatus::Modrinth,
             ContentUpdateAction::Curseforge { .. } => ContentUpdateStatus::Curseforge,
+            ContentUpdateAction::Pakku { .. } => ContentUpdateStatus::Pakku,
+            ContentUpdateAction::CheckFailed => ContentUpdateStatus::Unknown,
         }
     }
 }
@@ -1064,21 +1071,32 @@ impl ModMetadataManager {
         });
         modpack_files.par_extend(files);
 
+        let mut version_str = if index.version.trim().is_empty() {
+            "".into()
+        } else {
+            create_version_string(&index.version)
+        };
+        if let Some(origin) = &index.origin {
+            // The version often isn't changed between commits
+            let short_commit = origin.commit.get(..7).unwrap_or(&origin.commit);
+            version_str = format!("{version_str} ({short_commit})").trim_start().into();
+        }
+
         Some(Arc::new(ContentSummary {
             id: None,
             hash,
             filesize,
             name: Some(index.name),
             authors: index.author.map(|author| format!("By {author}").into()).unwrap_or_default(),
-            version_str: if index.version.trim().is_empty() {
-                "".into()
-            } else {
-                create_version_string(&index.version)
-            },
+            version_str,
             rich_description: None,
             png_icon: archive.by_name("icon.png").and_then(load_icon),
             extra: ContentType::PakkuModpack {
                 files: modpack_files.into(),
+                minecraft_version: index.minecraft_version,
+                loader: index.loader,
+                loader_version: index.loader_version,
+                origin: index.origin,
             },
         }))
     }

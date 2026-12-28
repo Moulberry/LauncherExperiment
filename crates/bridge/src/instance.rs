@@ -12,6 +12,7 @@ use schema::{
     curseforge::{CurseforgeModLoaderType, CurseforgeModpackFile, CurseforgeModpackMinecraft},
     loader::Loader,
     modrinth::ModrinthLoader,
+    pakku::PakkuGithubOrigin,
     server_status::ServerStatus,
     text_component::FlatTextComponent,
     unique_bytes::UniqueBytes,
@@ -348,6 +349,10 @@ pub enum ContentType {
     },
     PakkuModpack {
         files: Arc<[ModpackFile]>,
+        minecraft_version: Arc<str>,
+        loader: Loader,
+        loader_version: Option<Arc<str>>,
+        origin: Option<PakkuGithubOrigin>,
     },
     ResourcePack,
     ShaderPack,
@@ -358,7 +363,7 @@ impl ContentType {
         match self {
             ContentType::ModrinthModpack { files, .. } => Some(files),
             ContentType::CurseforgeModpack { files, .. } => Some(files),
-            ContentType::PakkuModpack { files } => Some(files),
+            ContentType::PakkuModpack { files, .. } => Some(files),
             _ => None,
         }
     }
@@ -437,12 +442,13 @@ pub enum ContentUpdateStatus {
     AlreadyUpToDate,
     Modrinth,
     Curseforge,
+    Pakku,
 }
 
 impl ContentUpdateStatus {
     pub fn can_update(&self) -> bool {
         match self {
-            ContentUpdateStatus::Modrinth | ContentUpdateStatus::Curseforge => true,
+            ContentUpdateStatus::Modrinth | ContentUpdateStatus::Curseforge | ContentUpdateStatus::Pakku => true,
             ContentUpdateStatus::Unknown
             | ContentUpdateStatus::ManualInstall
             | ContentUpdateStatus::ErrorNotFound

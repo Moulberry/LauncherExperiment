@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     io::{Cursor, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -14,16 +14,20 @@ use bridge::{
     modal_action::{ModalAction, ProgressTrackerFinishType},
     safe_path::SafePath,
 };
+use futures::StreamExt;
+use rand::RngCore;
 use rc_zip_sync::{ReadZip, rc_zip::EntryKind};
 use regex::Regex;
+use reqwest::StatusCode;
 use rustc_hash::FxHashMap;
 use schema::{
     loader::Loader,
     pakku::{
-        PakkuConfigJson, PakkuIndexFile, PakkuIndexJson, PakkuIndexSource, PakkuLockJson, PakkuProject,
-        PakkuProjectConfig, PakkuProjectFile, PakkuProjectSide, PakkuProjectType,
+        PakkuConfigJson, PakkuGithubOrigin, PakkuIndexFile, PakkuIndexJson, PakkuIndexSource, PakkuLockJson,
+        PakkuProject, PakkuProjectConfig, PakkuProjectFile, PakkuProjectSide, PakkuProjectType,
     },
 };
+use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha512};
 use walkdir::WalkDir;
@@ -36,6 +40,7 @@ const CONFIG_FILE: &str = "pakku.json";
 const ICON_FILE: &str = "icon.png";
 const MANUAL_OVERRIDES: &str = ".pakku/overrides/";
 const MANUAL_CLIENT_OVERRIDES: &str = ".pakku/client-overrides/";
+const GIT_LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/";
 const MAX_LOCK_FILE_VERSION: u32 = 2;
 
 #[derive(thiserror::Error, Debug)]
@@ -48,7 +53,9 @@ pub enum PakkuError {
     WriteZip(#[from] zip::result::ZipError),
     #[error("Not a Pakku modpack, unable to find pakku-lock.json")]
     MissingLockFile,
-    #[error("The zip contains more than one Pakku modpack:\n{0}\nExtract it and import one of the folders instead")]
+    #[error(
+        "Found more than one Pakku modpack:\n{0}\nImport one of these folders instead. For GitHub, use the link to the folder"
+    )]
     MultiplePacks(String),
     #[error("Unable to parse {0}:\n{1}")]
     InvalidJson(&'static str, serde_json::Error),
@@ -76,6 +83,16 @@ pub enum PakkuError {
     WrongHash(Arc<str>),
     #[error("Failed to download {0}:\n{1}")]
     Download(Arc<str>, reqwest::Error),
+    #[error("{0} is stored using Git LFS, which isn't supported")]
+    GitLfs(String),
+    #[error("Not a link to a GitHub repository: {0}")]
+    InvalidGithubLink(Arc<str>),
+    #[error("Unable to find the repository, branch or folder on GitHub")]
+    GithubNotFound,
+    #[error("Too many requests to GitHub, try again later")]
+    GithubRateLimit,
+    #[error("Failed to connect to GitHub:\n{0}")]
+    Github(reqwest::Error),
     #[error("Cancelled")]
     Cancelled,
 }
@@ -98,6 +115,7 @@ pub struct PakkuPack {
     pub minecraft_version: Arc<str>,
     pub loader: Loader,
     pub loader_version: Option<Arc<str>>,
+    pub origin: Option<PakkuGithubOrigin>,
     files: Vec<PackFile>,
     overrides: BTreeMap<SafePath, Vec<u8>>,
     icon: Option<Vec<u8>>,
@@ -110,8 +128,15 @@ impl PakkuPack {
             Self::read_folder(path)
         } else {
             let fallback_name = path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
-            Self::read_zip(&std::fs::File::open(path)?, &fallback_name)
+            Self::read_zip(&std::fs::File::open(path)?, None, &fallback_name)
         }
+    }
+
+    /// Reads a modpack from a zip that was downloaded using [`archive_url`]
+    fn read_github(path: &Path, origin: PakkuGithubOrigin) -> Result<Self, PakkuError> {
+        let mut pack = Self::read_zip(&std::fs::File::open(path)?, origin.path.as_deref(), &origin.repo)?;
+        pack.origin = Some(origin);
+        Ok(pack)
     }
 
     fn read_folder(root: &Path) -> Result<Self, PakkuError> {
@@ -141,7 +166,8 @@ impl PakkuPack {
         Self::resolve(&paths, &|path| Ok(std::fs::read(root.join(path))?), &fallback_name)
     }
 
-    fn read_zip<R: ReadZip>(file: &R, fallback_name: &str) -> Result<Self, PakkuError> {
+    /// `repository_path` is relative to the folder named after the repository
+    fn read_zip<R: ReadZip>(file: &R, repository_path: Option<&str>, fallback_name: &str) -> Result<Self, PakkuError> {
         let archive = file.read_zip()?;
 
         // Zips downloaded from git hosts contain a folder named after the repository, and the modpack
@@ -151,6 +177,8 @@ impl PakkuPack {
             if entry.kind() == EntryKind::File
                 && let Some(root) = entry.name.strip_suffix(LOCK_FILE)
                 && (root.is_empty() || root.ends_with('/'))
+                && repository_path
+                    .is_none_or(|path| root.split_once('/').and_then(|(_, root)| root.strip_suffix('/')) == Some(path))
             {
                 roots.push(root.to_string());
             }
@@ -209,7 +237,11 @@ impl PakkuPack {
 
         let mut overrides = BTreeMap::new();
         for (path, source) in resolve_overrides(paths, &config)? {
-            overrides.insert(path, read(source)?);
+            let bytes = read(source)?;
+            if bytes.starts_with(GIT_LFS_POINTER) {
+                return Err(PakkuError::GitLfs(source.to_string()));
+            }
+            overrides.insert(path, bytes);
         }
 
         let mut files: Vec<PackFile> = Vec::new();
@@ -234,6 +266,7 @@ impl PakkuPack {
             minecraft_version,
             loader,
             loader_version,
+            origin: None,
             files,
             overrides,
             icon: if has_file(ICON_FILE) {
@@ -242,6 +275,11 @@ impl PakkuPack {
                 None
             },
         })
+    }
+
+    /// Filename used for the modpack in the mods folder
+    pub fn filename(&self) -> Option<SafePath> {
+        SafePath::new(&format!("{}.zip", sanitize_filename::sanitize(&*self.name)))
     }
 
     /// Writes the zip that is installed into the instance.
@@ -263,6 +301,7 @@ impl PakkuPack {
             minecraft_version: self.minecraft_version,
             loader: self.loader,
             loader_version: self.loader_version,
+            origin: self.origin,
             files,
         };
         let index = serde_json::to_vec_pretty(&index).map_err(std::io::Error::from)?;
@@ -603,10 +642,228 @@ fn verify_and_hash(file: &PackFile, bytes: &[u8]) -> Result<[u8; 20], PakkuError
     Ok(Sha1::digest(bytes).into())
 }
 
+struct GithubLink {
+    owner: Arc<str>,
+    repo: Arc<str>,
+    /// Everything after `/tree/`. This is a branch followed by a path, but either can contain slashes
+    tree: Vec<String>,
+}
+
+impl GithubLink {
+    fn parse(link: &str) -> Option<Self> {
+        let link = link.trim();
+        let url = match url::Url::parse(link) {
+            Ok(url) => url,
+            Err(url::ParseError::RelativeUrlWithoutBase) => url::Url::parse(&format!("https://{link}")).ok()?,
+            Err(_) => return None,
+        };
+        if !matches!(url.scheme(), "http" | "https") || !matches!(url.host_str()?, "github.com" | "www.github.com") {
+            return None;
+        }
+
+        let mut segments = url
+            .path_segments()?
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| urlencoding::decode(segment).ok().map(|segment| segment.into_owned()))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter();
+
+        let owner = segments.next()?;
+        let repo = segments.next()?;
+        let repo = repo.strip_suffix(".git").unwrap_or(&repo);
+        if repo.is_empty() {
+            return None;
+        }
+
+        let tree: Vec<String> = match segments.next().as_deref() {
+            None => Vec::new(),
+            Some("tree") if segments.len() > 0 => segments.collect(),
+            Some(_) => return None,
+        };
+
+        Some(Self {
+            owner: owner.into(),
+            repo: repo.into(),
+            tree,
+        })
+    }
+
+    /// Every combination of (reference, path) that the link could be referring to
+    fn candidates(&self) -> Vec<(Option<Arc<str>>, Option<Arc<str>>)> {
+        if self.tree.is_empty() {
+            return vec![(None, None)];
+        }
+        (1..=self.tree.len())
+            .map(|split| {
+                let (reference, path) = self.tree.split_at(split);
+                let path = (!path.is_empty()).then(|| path.join("/").into());
+                (Some(reference.join("/").into()), path)
+            })
+            .collect()
+    }
+}
+
+fn commits_url(owner: &str, repo: &str, reference: Option<&str>, path: Option<&str>) -> url::Url {
+    let mut url = url::Url::parse("https://api.github.com/repos").unwrap();
+    url.path_segments_mut().unwrap().extend([owner, repo, "commits"]);
+    let mut query = url.query_pairs_mut();
+    query.append_pair("per_page", "1");
+    if let Some(reference) = reference {
+        query.append_pair("sha", reference);
+    }
+    if let Some(path) = path {
+        query.append_pair("path", path);
+    }
+    drop(query);
+    url
+}
+
+fn archive_url(origin: &PakkuGithubOrigin) -> url::Url {
+    let mut url = url::Url::parse("https://codeload.github.com").unwrap();
+    url.path_segments_mut()
+        .unwrap()
+        .extend([&*origin.owner, &*origin.repo, "zip", &*origin.commit]);
+    url
+}
+
+fn github_status_error(status: StatusCode) -> Option<PakkuError> {
+    match status {
+        // No repository, empty repository, no reference
+        StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
+            Some(PakkuError::GithubNotFound)
+        },
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => Some(PakkuError::GithubRateLimit),
+        _ => None,
+    }
+}
+
+fn check_github_response(response: reqwest::Response) -> Result<reqwest::Response, PakkuError> {
+    match github_status_error(response.status()) {
+        Some(error) => Err(error),
+        None => response.error_for_status().map_err(PakkuError::Github),
+    }
+}
+
 impl BackendState {
+    /// Finds the modpack that a link to GitHub refers to
+    pub async fn find_pakku_origin(&self, link: &str) -> Result<PakkuGithubOrigin, PakkuError> {
+        let parsed = GithubLink::parse(link).ok_or_else(|| PakkuError::InvalidGithubLink(link.into()))?;
+
+        for (reference, path) in parsed.candidates() {
+            match self
+                .find_latest_pakku_commit(&parsed.owner, &parsed.repo, reference.as_deref(), path.as_deref())
+                .await
+            {
+                Ok(commit) => {
+                    return Ok(PakkuGithubOrigin {
+                        owner: parsed.owner,
+                        repo: parsed.repo,
+                        reference,
+                        path,
+                        commit,
+                    });
+                },
+                Err(PakkuError::GithubNotFound) => {},
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(PakkuError::GithubNotFound)
+    }
+
+    /// Finds the latest commit that changed something in `path`
+    pub async fn find_latest_pakku_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        reference: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Arc<str>, PakkuError> {
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: Arc<str>,
+        }
+
+        let request = self.http_client_provider.redirecting().get(commits_url(owner, repo, reference, path));
+        let response = check_github_response(request.send().await.map_err(PakkuError::Github)?)?;
+        let commits: Vec<Commit> = response.json().await.map_err(PakkuError::Github)?;
+        commits.into_iter().next().map(|commit| commit.sha).ok_or(PakkuError::GithubNotFound)
+    }
+
+    pub async fn download_pakku_pack(
+        &self,
+        origin: PakkuGithubOrigin,
+        modal_action: &ModalAction,
+    ) -> Result<PakkuPack, PakkuError> {
+        let title = format!("Downloading {}/{}", origin.owner, origin.repo);
+        let tracker = modal_action.push_tracker(title.as_str().into());
+
+        let temp_path = self.directories.temp_dir.join(format!("pakku_{}.zip", rand::thread_rng().next_u64()));
+        let _delete_temp = scopeguard::guard(temp_path.clone(), |path| _ = std::fs::remove_file(path));
+
+        let result = async {
+            let request = self.http_client_provider.redirecting().get(archive_url(&origin));
+            let response = check_github_response(request.send().await.map_err(PakkuError::Github)?)?;
+
+            // GitHub usually doesn't send the size, since it creates the zip while sending it
+            tracker.set_total(response.content_length().unwrap_or(0) as usize);
+
+            std::fs::create_dir_all(&self.directories.temp_dir)?;
+            let mut file = std::fs::File::create(&temp_path)?;
+            let mut stream = response.bytes_stream();
+            let mut downloaded = 0;
+            while let Some(chunk) = stream.next().await {
+                if modal_action.has_requested_cancel() {
+                    return Err(PakkuError::Cancelled);
+                }
+                let chunk = chunk.map_err(PakkuError::Github)?;
+                file.write_all(&chunk)?;
+
+                const MEGABYTE: usize = 1_000_000;
+                let old_megabytes = downloaded / MEGABYTE;
+                downloaded += chunk.len();
+                if downloaded / MEGABYTE != old_megabytes {
+                    tracker.set_title(format!("{title} ({} MB)", downloaded / MEGABYTE).into());
+                }
+                tracker.add_count(chunk.len());
+            }
+            Ok(())
+        }
+        .await;
+        tracker.set_finished(ProgressTrackerFinishType::from_err(result.is_err()));
+        result?;
+
+        tokio::task::spawn_blocking(move || PakkuPack::read_github(&temp_path, origin))
+            .await
+            .unwrap()
+    }
+
+    /// Writes the modpack into the content library, returning the path
+    pub async fn store_pakku_pack(
+        &self,
+        mut pack: PakkuPack,
+        modal_action: &ModalAction,
+    ) -> Result<PathBuf, PakkuError> {
+        self.download_unhashed_pakku_files(&mut pack, modal_action).await?;
+        if modal_action.has_requested_cancel() {
+            return Err(PakkuError::Cancelled);
+        }
+
+        let content_library_dir = self.directories.content_library_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = pack.write()?;
+            let hash = Sha1::digest(&bytes).into();
+            let library_path = crate::fs::create_content_library_path(&content_library_dir, hash, Some("zip"));
+            crate::fs::write_safe(&library_path, &bytes)?;
+            Ok(library_path)
+        })
+        .await
+        .unwrap()
+    }
+
     /// Content is identified by sha1, but Pakku doesn't have it for files from GitHub.
     /// These files are downloaded now instead of when launching.
-    pub async fn download_unhashed_pakku_files(
+    async fn download_unhashed_pakku_files(
         &self,
         pack: &mut PakkuPack,
         modal_action: &ModalAction,

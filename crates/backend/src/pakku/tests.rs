@@ -378,19 +378,34 @@ fn reads_zips_with_nested_pack() {
         ("repo-main/config/b.toml", b"b"),
         ("repo-main/pack/examples/other/pakku-lock.json", lock),
     ]);
-    let pack = PakkuPack::read_zip(&zip.as_slice(), "zip name").unwrap();
+    let pack = PakkuPack::read_zip(&zip.as_slice(), None, "zip name").unwrap();
     assert_eq!(&*pack.name, "Nested");
     assert_eq!(override_paths(&pack), ["config/a.toml"]);
 
     let zip = make_zip(&[("a/pakku-lock.json", lock), ("b/pakku-lock.json", lock)]);
     assert!(matches!(
-        PakkuPack::read_zip(&zip.as_slice(), "").err(),
+        PakkuPack::read_zip(&zip.as_slice(), None, "").err(),
         Some(PakkuError::MultiplePacks(_))
     ));
 
+    let find = |path: &str| PakkuPack::read_zip(&zip.as_slice(), Some(path), "");
+    assert!(
+        matches!(find("a").err(), Some(PakkuError::MissingLockFile)),
+        "should be relative to the repository"
+    );
+    let zip = make_zip(&[
+        ("repo/a/pakku-lock.json", lock),
+        ("repo/b/pakku-lock.json", lock),
+        ("repo/b/icon.png", b"b"),
+    ]);
+    let find = |path: &str| PakkuPack::read_zip(&zip.as_slice(), Some(path), "");
+    assert_eq!(find("a").unwrap().icon, None);
+    assert_eq!(find("b").unwrap().icon.as_deref(), Some(&b"b"[..]));
+    assert!(matches!(find("c").err(), Some(PakkuError::MissingLockFile)));
+
     let zip = make_zip(&[("not-pakku-lock.json", lock)]);
     assert!(matches!(
-        PakkuPack::read_zip(&zip.as_slice(), "").err(),
+        PakkuPack::read_zip(&zip.as_slice(), None, "").err(),
         Some(PakkuError::MissingLockFile)
     ));
 }
@@ -416,7 +431,7 @@ fn written_pack_loads_as_modpack() {
     assert_eq!(summary.name.as_deref(), Some("My Pack"));
     assert_eq!(&*summary.version_str, "v1.2");
 
-    let ContentType::PakkuModpack { files } = &summary.extra else {
+    let ContentType::PakkuModpack { files, .. } = &summary.extra else {
         panic!("unexpected content type: {:?}", summary.extra);
     };
     let find = |path: &str| -> &ModpackFile { files.iter().find(|file| file.path.as_str() == path).unwrap() };
@@ -427,4 +442,146 @@ fn written_pack_loads_as_modpack() {
     let disabled = find("mods/b.jar");
     assert!(disabled.default_disabled);
     assert!(matches!(disabled.source, ModpackFileSource::DownloadCurseforge { file_id: 5814089 }));
+}
+
+#[test]
+fn parses_github_links() {
+    let parse = |link: &str| {
+        let link = GithubLink::parse(link)?;
+        Some((link.owner.to_string(), link.repo.to_string(), link.tree.join("|")))
+    };
+    let expected = |tree: &str| Some(("owner".to_string(), "repo".to_string(), tree.to_string()));
+
+    for link in [
+        "https://github.com/owner/repo",
+        " https://github.com/owner/repo/ ",
+        "https://github.com/owner/repo.git",
+        "https://www.github.com/owner/repo?tab=readme#readme",
+        "http://github.com/owner/repo",
+        "github.com/owner/repo",
+    ] {
+        assert_eq!(parse(link), expected(""), "{link}");
+    }
+    assert_eq!(parse("https://github.com/owner/repo/tree/main"), expected("main"));
+    assert_eq!(parse("https://github.com/owner/repo/tree/main/My%20Pack"), expected("main|My Pack"));
+
+    for link in [
+        "",
+        "owner/repo",
+        "https://github.com/owner",
+        "https://github.com/owner/repo/issues/1",
+        "https://github.com/owner/repo/tree",
+        "https://gitlab.com/owner/repo",
+        "https://github.com.example.com/owner/repo",
+        "ftp://github.com/owner/repo",
+        "git@github.com:owner/repo.git",
+    ] {
+        assert_eq!(parse(link), None, "{link}");
+    }
+}
+
+#[test]
+fn finds_every_meaning_of_github_link() {
+    let candidates = |link: &str| -> Vec<(Option<String>, Option<String>)> {
+        let link = GithubLink::parse(link).unwrap();
+        link.candidates()
+            .into_iter()
+            .map(|(a, b)| (a.map(|a| a.to_string()), b.map(|b| b.to_string())))
+            .collect()
+    };
+    let some = |value: &str| Some(value.to_string());
+
+    assert_eq!(candidates("github.com/a/b"), [(None, None)]);
+    assert_eq!(candidates("github.com/a/b/tree/main"), [(some("main"), None)]);
+    assert_eq!(
+        candidates("github.com/a/b/tree/feature/x/pack"),
+        [
+            (some("feature"), some("x/pack")),
+            (some("feature/x"), some("pack")),
+            (some("feature/x/pack"), None),
+        ]
+    );
+}
+
+#[test]
+fn creates_github_urls() {
+    assert_eq!(
+        commits_url("a", "b", None, None).as_str(),
+        "https://api.github.com/repos/a/b/commits?per_page=1"
+    );
+    assert_eq!(
+        commits_url("a", "b", Some("feature/x&y"), Some("My Pack")).as_str(),
+        "https://api.github.com/repos/a/b/commits?per_page=1&sha=feature%2Fx%26y&path=My+Pack"
+    );
+    assert_eq!(
+        archive_url(&origin()).as_str(),
+        "https://codeload.github.com/owner/repo/zip/0123456789abcdef"
+    );
+}
+
+fn origin() -> PakkuGithubOrigin {
+    PakkuGithubOrigin {
+        owner: "owner".into(),
+        repo: "repo".into(),
+        reference: None,
+        path: Some("pack".into()),
+        commit: "0123456789abcdef".into(),
+    }
+}
+
+#[test]
+fn origin_is_kept_in_written_pack() {
+    let dir = TempDir::new();
+    let path = dir.0.join("download.zip");
+    std::fs::write(
+        &path,
+        make_zip(&[("repo-0123/pack/pakku-lock.json", lock(vec![]).to_string().as_bytes())]),
+    )
+    .unwrap();
+
+    let pack = PakkuPack::read_github(&path, origin()).unwrap();
+    assert_eq!(&*pack.name, "repo");
+
+    let manager = Arc::new(ModMetadataManager::load(dir.0.join("meta").into(), dir.0.join("library").into()));
+    let summary = manager.get_bytes(&pack.write().unwrap(), Some("zip".as_ref()));
+    assert_eq!(&*summary.version_str, "(0123456)");
+    let ContentType::PakkuModpack {
+        origin: Some(loaded),
+        loader,
+        minecraft_version,
+        ..
+    } = &summary.extra
+    else {
+        panic!("unexpected content type: {:?}", summary.extra);
+    };
+    assert_eq!(*loaded, origin());
+    assert_eq!(*loader, Loader::Forge);
+    assert_eq!(&**minecraft_version, "1.20.1");
+}
+
+#[test]
+fn rejects_git_lfs_pointers() {
+    let lock = lock(vec![]).to_string();
+    let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n";
+    let zip = make_zip(&[
+        ("pakku-lock.json", lock.as_bytes()),
+        ("pakku.json", br#"{ "overrides": ["config"] }"#),
+        ("config/big.bin", pointer),
+    ]);
+    assert!(matches!(
+        PakkuPack::read_zip(&zip.as_slice(), None, "").err(),
+        Some(PakkuError::GitLfs(_))
+    ));
+}
+
+#[test]
+fn distinguishes_missing_from_rate_limited() {
+    let error = |status: u16| github_status_error(StatusCode::from_u16(status).unwrap());
+    for status in [404, 409, 422] {
+        assert!(matches!(error(status), Some(PakkuError::GithubNotFound)), "{status}");
+    }
+    for status in [403, 429] {
+        assert!(matches!(error(status), Some(PakkuError::GithubRateLimit)), "{status}");
+    }
+    assert!(error(200).is_none());
 }
